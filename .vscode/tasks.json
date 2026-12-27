@@ -29,10 +29,7 @@
                 "panel": "dedicated",
                 "clear": false
             },
-            "group": {
-                "kind": "test",
-                "isDefault": true
-            }
+            "group": "test"
         },
         {
             "label": "Power ID: 在 VS Code 内打开可视化工作台",
@@ -48,6 +45,10 @@
             "presentation": {
                 "reveal": "never",
                 "close": true
+            },
+            "group": {
+                "kind": "test",
+                "isDefault": true
             }
         },
         {
@@ -77,7 +78,8 @@
                 "reveal": "silent",
                 "panel": "dedicated",
                 "clear": false
-            }
+            },
+            "group": "test"
         },
         {
             "label": "Thermal ID: 在 VS Code 内打开温漂标定工作台",
@@ -93,7 +95,8 @@
             "presentation": {
                 "reveal": "never",
                 "close": true
-            }
+            },
+            "group": "test"
         }
     ],
     "inputs": [

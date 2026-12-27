@@ -15,9 +15,44 @@
 /* 启动静止校准与温漂标定等离线开关已统一收口至 user/calib/calib_config.h，
  * 静止校准默认阈值与预热判定配置见 user/calib/imu_calib/imu_calib_config.h。 */
 
+/* VQF 姿态融合模式与板载磁力计（IST8310）切换总控宏：
+ * - INS_VQF_USE_9D = 0U（默认）：纯 6D 模式（仅 BMI088 陀螺+加计），默认同时关闭磁力计初始化、I2C3 采样、
+ *   PG3 EXTI3 消费与 updateMag()，保证与既有 6D 链路完全等价；
+ * - INS_VQF_USE_9D = 1U：9D 模式（启用 IST8310 200 Hz 连续采样 + PG3 EXTI3 DRDY 同步 + 硬/软铁与轴对齐预处理 +
+ *   VQF updateMag()/getQuat9D()）；若 IST8310 初始化或运行期总线异常，自动降级维持 6D 连续输出。
+ * - INS_MAG_ENABLE 默认跟随 INS_VQF_USE_9D；也可在 6D 模式下单独设为 1U 仅采集磁力计快照供离线标定。 */
+#ifndef INS_VQF_USE_9D
+#define INS_VQF_USE_9D 1U
+#endif
+
+#ifndef INS_MAG_ENABLE
+#define INS_MAG_ENABLE INS_VQF_USE_9D
+#endif
+
+#if (INS_VQF_USE_9D != 0U) && (INS_MAG_ENABLE == 0U)
+#error "INS_VQF_USE_9D requires INS_MAG_ENABLE != 0U"
+#endif
+
 /* VQF 采样周期，单位为秒。 */
 #define VQF_GYR_DT 0.001f   /* 姿态滤波器的陀螺采样周期，单位 s，当前值对应 1000 Hz。 */
 #define VQF_ACC_DT 0.0025f  /* 姿态滤波器的加速度采样周期，单位 s，当前值对应 400 Hz。 */
+#define VQF_MAG_DT 0.005f   /* 姿态滤波器的磁力计采样周期，单位 s，当前值对应 IST8310 200 Hz 连续输出。 */
+
+/* 磁力计硬铁偏移（uT，IST8310 原生系）与 3x3 轴对齐/软铁校准矩阵（m_body = S * (m_raw - b)）。
+ * [E0 待上板验证与标定] 默认零偏移 + 单位阵；正式启用 9D 航向前须在实车确认 IST8310 相对 BMI088 的轴向映射，
+ * 并由离线椭球拟合填入整车硬/软铁校准参数。 */
+#define MAG_HARD_IRON_X     0.0f
+#define MAG_HARD_IRON_Y     0.0f
+#define MAG_HARD_IRON_Z     0.0f
+#define MAG_ALIGN_SOFT_00   1.0f
+#define MAG_ALIGN_SOFT_01   0.0f
+#define MAG_ALIGN_SOFT_02   0.0f
+#define MAG_ALIGN_SOFT_10   0.0f
+#define MAG_ALIGN_SOFT_11   1.0f
+#define MAG_ALIGN_SOFT_12   0.0f
+#define MAG_ALIGN_SOFT_20   0.0f
+#define MAG_ALIGN_SOFT_21   0.0f
+#define MAG_ALIGN_SOFT_22   1.0f
 
 /* IMU 加热器配置。 */
 #define TEMP_TARGET_C               40.0f    /* 加热目标及预热稳定判断的目标温度，单位 °C */

@@ -184,6 +184,32 @@ header.toolbar {
   font-variant-numeric: tabular-nums;
 }
 
+/* 2.5 连接故障诊断与自动重连横幅（正常连接时隐藏） */
+.conn-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 5px 10px; flex: 0 0 auto;
+  background: rgba(244, 135, 113, 0.11);
+  border-bottom: 1px solid rgba(244, 135, 113, 0.35);
+  font-size: 11px; line-height: 1.35;
+}
+.conn-banner.reconnecting {
+  background: rgba(224, 122, 47, 0.12);
+  border-bottom-color: rgba(224, 122, 47, 0.4);
+}
+.conn-main {
+  display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap; min-width: 0; flex: 1;
+}
+.conn-title { color: var(--err); font-weight: 600; white-space: nowrap; }
+.conn-banner.reconnecting .conn-title { color: var(--ember-hi); }
+.conn-reason { color: var(--text-bright); font-family: var(--font-mono); font-size: 10.8px; word-break: break-word; }
+.conn-hint { color: var(--muted); font-size: 10.5px; }
+.conn-actions {
+  display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; white-space: nowrap;
+}
+.conn-retry {
+  font: 10.5px/1 var(--font-mono); color: var(--warn);
+}
+
 /* 3. 主工作台与拖拽分割条 */
 .workbench {
   flex: 1; display: flex; min-height: 0; min-width: 0; overflow: hidden;

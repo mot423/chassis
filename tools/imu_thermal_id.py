@@ -776,10 +776,10 @@ def write_thermal_dashboard(runs: Sequence[ThermalIdRun], res: dict[str, Any], o
 
 
 def pull_thermal_log_emberprobe(out_path: Path, progress_cb: Any = None) -> ThermalIdRun:
-    """经 EmberProbe 无线切片拉取 imu_thermal_id_log 并保存为标准 .bin。"""
+    """经 EmberProbe MCP 无线切片拉取 imu_thermal_id_log 并保存为标准 .bin。"""
     if progress_cb:
         progress_cb(0, 1, "读取 CCMRAM 文件头...")
-    hdr_res = ep._run_node(ep.READ_JS, ["--variables", "imu_thermal_id_log.header"])
+    hdr_res = ep.read_variables(["imu_thermal_id_log.header"])
     h = ep._extract_struct_fields(hdr_res.get("values", {}).get("imu_thermal_id_log.header", {}))
     if not h or int(h.get("magic", 0)) != TMID_MAGIC:
         raise ep.EmberProbeError("未读到有效 imu_thermal_id_log.header（请确认已以 IMU_THERMAL_ID_ENABLE=1 编译烧录）", hdr_res)
@@ -806,48 +806,33 @@ def pull_thermal_log_emberprobe(out_path: Path, progress_cb: Any = None) -> Ther
     if total == 0:
         raise ep.EmberProbeError("车端温漂录制计数 count == 0")
 
+    elems = ep.pull_struct_array_slices(
+        "imu_thermal_id_log.samples",
+        total=total,
+        initial_chunk=64,
+        min_chunk=8,
+        progress_cb=progress_cb,
+    )
     samples: list[tuple[Any, ...]] = []
-    chunk = 48
-    idx = 0
-    while idx < total:
-        end = min(total - 1, idx + chunk - 1)
-        expr = f"imu_thermal_id_log.samples[{idx}:{end}]"
-        if progress_cb:
-            progress_cb(idx, total, f"拉取切片 {idx}/{total}...")
-        try:
-            res = ep._run_node(ep.READ_JS, ["--variables", expr], timeout_s=30.0)
-        except ep.EmberProbeError as exc:
-            if "BUDGET" in str(exc.diagnostic.get("error", {}).get("code", "")) and chunk > 8:
-                chunk = max(8, chunk // 2)
-                continue
-            raise
-        item = res.get("values", {}).get(expr, {})
-        elems = ep._extract_array_elements(item)
-        if len(elems) != (end - idx + 1):
-            if chunk > 8:
-                chunk = max(8, chunk // 2)
-                continue
-            raise ep.EmberProbeError(f"切片 {expr} 元素数不匹配", res)
-        for row in elems:
-            samples.append(
-                (
-                    int(row["tick_start_ms"]) & 0xFFFFFFFF,
-                    int(row["temp_edge_tick_ms"]) & 0xFFFFFFFF,
-                    float(row["gyr_mean_x"]),
-                    float(row["gyr_mean_y"]),
-                    float(row["gyr_mean_z"]),
-                    float(row["gyr_std_x"]),
-                    float(row["gyr_std_y"]),
-                    float(row["gyr_std_z"]),
-                    float(row["temp_mean_c"]),
-                    int(row["window_span_ms"]) & 0xFFFF,
-                    int(row["gyr_count"]) & 0xFFFF,
-                    int(row["heater_out_mean"]) & 0xFFFF,
-                    int(row["acc_dev_cmps2"]) & 0xFF,
-                    int(row["flags"]) & 0xFF,
-                )
+    for row in elems:
+        samples.append(
+            (
+                int(row["tick_start_ms"]) & 0xFFFFFFFF,
+                int(row["temp_edge_tick_ms"]) & 0xFFFFFFFF,
+                float(row["gyr_mean_x"]),
+                float(row["gyr_mean_y"]),
+                float(row["gyr_mean_z"]),
+                float(row["gyr_std_x"]),
+                float(row["gyr_std_y"]),
+                float(row["gyr_std_z"]),
+                float(row["temp_mean_c"]),
+                int(row["window_span_ms"]) & 0xFFFF,
+                int(row["gyr_count"]) & 0xFFFF,
+                int(row["heater_out_mean"]) & 0xFFFF,
+                int(row["acc_dev_cmps2"]) & 0xFF,
+                int(row["flags"]) & 0xFF,
             )
-        idx = end + 1
+        )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(pack_thermal_bytes(header, samples))

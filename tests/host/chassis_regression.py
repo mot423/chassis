@@ -178,8 +178,8 @@ int main(void)
         assert(target.vy == 0.0f && target.wz > 0.0f);
         min_spin = fminf(min_spin, target.wz); max_spin = fmaxf(max_spin, target.wz);
     }
-    assert(fabsf(min_spin - 0.3f * CHASSIS_MAX_ANGULAR_RAD_S) < 0.02f);
-    assert(fabsf(max_spin - 0.6f * CHASSIS_MAX_ANGULAR_RAD_S) < 0.02f);
+    assert(fabsf(min_spin - (CHASSIS_SPIN_VARIABLE_CENTER_RATIO - CHASSIS_SPIN_VARIABLE_AMPLITUDE_RATIO) * CHASSIS_MAX_ANGULAR_RAD_S) < 0.02f);
+    assert(fabsf(max_spin - (CHASSIS_SPIN_VARIABLE_CENTER_RATIO + CHASSIS_SPIN_VARIABLE_AMPLITUDE_RATIO) * CHASSIS_MAX_ANGULAR_RAD_S) < 0.02f);
     imu_data.yaw_rate = 0.0f;
     /* 本地 IMU 过期但世界航向仍新鲜：AUTO 照常运行（不因本地 IMU 异常拉停），遥控世界系停止。 */
     clock_tick = 100; world_heading_data.tick = 50;
@@ -210,6 +210,54 @@ int main(void)
     actChassis = CHASSIS_STOP; assert(chassis_update(&c, 101) && zero_output());
     actChassis = CHASSIS_FREE; send_ok = false; assert(!chassis_update(&c, 101)); send_ok = true;
     assert(chassis_update(&c, 101) && !zero_output());
+    /* 遥控小陀螺：云台在线时优先用 0x320 云台相对角解算（不受底盘 IMU 偏角/离线影响），
+     * 云台离线时回退底盘 IMU，两者皆离线停止；CHASSIS_AUTO 小陀螺仍严格走导航世界航向。 */
+    refresh_sources(102);
+    const float half_pi = 1.57079632679f;
+    const float stick_vx = c.stick_x * CHASSIS_MAX_TRANSLATION_MPS;
+    imu_data.yaw_rad = 0.7f;
+    world_heading_data.world_yaw_rad = 0.0f;
+    gimbal_data = (gimbal_data_t){ .tick = 102, .online = true, .angle_valid = true, .yaw_angle_rad = half_pi };
+    const chassis_mode_t spin_modes[] = {CHASSIS_SPIN, CHASSIS_SPIN_UNLIMITED, CHASSIS_FOLLOW_UNLIMITED};
+    for (unsigned i = 0; i < sizeof(spin_modes) / sizeof(spin_modes[0]); i++)
+    {
+        actChassis = spin_modes[i];
+        chassis_port_feedback(102, false, &f);
+        assert(f.gimbal_online);
+        resolve_target(actChassis, &c, &f, &target);
+        assert(fabsf(target.vx) < 1e-4f && fabsf(target.vy - stick_vx) < 1e-4f && target.wz > 0.0f);
+    }
+    /* 云台角为 -pi/2（归一化 3pi/2）且底盘 IMU 过期：遥控小陀螺仍正常运行，推前向右。 */
+    clock_tick = 205;
+    gimbal_data.tick = 200; gimbal_data.yaw_angle_rad = -half_pi;
+    for (unsigned j = 0; j < 4; j++) motor_state[j].feedback_tick = 205;
+    actChassis = CHASSIS_SPIN;
+    chassis_port_feedback(205, false, &f);
+    assert(f.gimbal_online && !f.imu_valid);
+    assert(resolve_target(actChassis, &c, &f, &target) == CHASSIS_BEHAVIOR_SPIN_FAST);
+    assert(fabsf(target.vx) < 1e-4f && fabsf(target.vy + stick_vx) < 1e-4f && target.wz > 0.0f);
+    assert(chassis_update(&c, 205) && !zero_output());
+    /* 云台超时离线（> 20 ms）且 IMU 有效：回退底盘 IMU 世界系（yaw=+pi/2 时推前向右）。 */
+    refresh_sources(250);
+    imu_data.yaw_rad = half_pi;
+    chassis_port_feedback(250, false, &f);
+    assert(!f.gimbal_online && f.imu_valid);
+    assert(resolve_target(actChassis, &c, &f, &target) == CHASSIS_BEHAVIOR_SPIN_FAST);
+    assert(fabsf(target.vx) < 1e-4f && fabsf(target.vy + stick_vx) < 1e-4f && target.wz > 0.0f);
+    /* CHASSIS_AUTO 下即便云台在线且为 SPIN_FAST，仍严格按导航世界航向解算。 */
+    gimbal_data.tick = 250; gimbal_data.yaw_angle_rad = half_pi;
+    world_heading_data.world_yaw_rad = 0.0f;
+    c.nav_behavior = CHASSIS_BEHAVIOR_SPIN_FAST;
+    actChassis = CHASSIS_AUTO;
+    chassis_port_feedback(250, true, &f);
+    assert(f.gimbal_online && f.heading_aligned);
+    assert(resolve_target(actChassis, &c, &f, &target) == CHASSIS_BEHAVIOR_SPIN_FAST);
+    assert(fabsf(target.vx - c.nav_vx) < 1e-4f && fabsf(target.vy) < 1e-4f);
+    /* 还原后续测试状态。 */
+    c.nav_behavior = CHASSIS_BEHAVIOR_TRANSLATE;
+    imu_data.yaw_rad = 0.0f;
+    gimbal_data = (gimbal_data_t){0};
+
     /* 实际任务连续运行：有效命令后NaN/Inf不喂NAV、不覆盖旧有效命令，200ms失效、202ms恢复。 */
     task_scenario = 1; actChassis = CHASSIS_AUTO; refresh_sources(0);
     if (!setjmp(task_exit)) Chassis_Task(NULL);

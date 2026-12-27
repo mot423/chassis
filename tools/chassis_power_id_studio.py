@@ -43,7 +43,11 @@ from emberprobe_ui_theme import (  # noqa: E402
     svg_polyline as _svg_polyline,
 )
 
-UI_VERSION = compute_ui_version(Path(__file__).resolve(), TOOLS_DIR / "emberprobe_ui_theme.py")
+UI_VERSION = compute_ui_version(
+    Path(__file__).resolve(),
+    TOOLS_DIR / "emberprobe_ui_theme.py",
+    TOOLS_DIR / "emberprobe_bridge.py",
+)
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -67,7 +71,7 @@ __EMBERPROBE_BASE_CSS__
     </span>
     <span>EmberProbe · Power ID</span>
     <span id="modeBadge" class="tag b-ember"><span class="led led-ember"></span>LIVE</span>
-    <span id="elfBadge" class="tag" style="cursor:pointer" title="点击刷新板端连接状态" onclick="pollLive()"><span class="led led-idle"></span>未连接</span>
+    <span id="elfBadge" class="tag" style="cursor:pointer" title="点击立即刷新/重连板端" onclick="manualReconnect()"><span class="led led-idle"></span>未连接</span>
   </div>
 
   <div class="toolbar-actions" id="topActions">
@@ -101,10 +105,25 @@ __EMBERPROBE_BASE_CSS__
   <div class="stage" id="st1" title="CAN1 四轮 C620 在线状态 / 帧龄 / 峰值温度"><span class="led led-idle"></span><span class="stage-k">CAN1</span><span class="stage-v">--</span></div>
   <div class="stage" id="st2" title="CAN2 超电 0x052 帧率 / 帧龄 / 剩余能量"><span class="led led-idle"></span><span class="stage-k">0x052</span><span class="stage-v">--</span></div>
   <div class="stage" id="st3" title="CCMRAM 录制状态 / 分频 / 进度"><span class="led led-idle"></span><span class="stage-k">CCMRAM</span><span class="stage-v">--</span></div>
-  <div class="stage" id="st4" title="EmberProbe DAPLink 会话与 ELF 一致性"><span class="led led-idle"></span><span class="stage-k">DAPLink</span><span class="stage-v">EmberProbe</span></div>
+  <div class="stage clickable" id="st4" onclick="manualReconnect()" title="EmberProbe MCP / DAPLink 连接状态（点击立即重连）"><span class="led led-idle"></span><span class="stage-k">DAPLink</span><span class="stage-v">检测中...</span></div>
   <div class="stage clickable" id="st5" onclick="soloOrFocus('timing')" title="点击聚焦时延与 0x052 窗口"><span class="led led-idle"></span><span class="stage-k">时延</span><span class="stage-v">--</span></div>
   <div class="stage clickable" id="st6" onclick="soloOrFocus('cov')" title="点击聚焦四象限激励覆盖窗口"><span class="led led-idle"></span><span class="stage-k">拟合</span><span class="stage-v">--</span></div>
   <div class="stage clickable" id="st7" onclick="soloOrFocus('scatter')" title="点击聚焦拟合精度与裕量窗口"><span class="led led-idle"></span><span class="stage-k">验证</span><span class="stage-v">--</span></div>
+</div>
+
+<!-- 2.5 连接故障诊断与自动重连横幅（正常连接后自动隐藏） -->
+<div class="conn-banner hidden" id="connBanner" role="alert">
+  <div class="conn-main">
+    <span class="tag b-err" id="connCode">DISCONNECTED</span>
+    <span class="conn-title" id="connTitle">板端连接失败</span>
+    <span class="conn-reason" id="connReason">--</span>
+    <span class="conn-hint" id="connHint"></span>
+  </div>
+  <div class="conn-actions">
+    <span class="conn-retry" id="connRetryInfo"></span>
+    <button class="btn-ember btn-mini" id="btnReconnectNow" onclick="manualReconnect()">立即重连</button>
+    <button class="btn-ghost btn-mini" id="btnToggleAutoRetry" onclick="toggleAutoRetry()">暂停自动重连</button>
+  </div>
 </div>
 
 <!-- 3. 主工作台：左示波区 + 垂直分割条 + 右 Watch 侧栏 -->
@@ -310,7 +329,7 @@ __EMBERPROBE_BASE_CSS__
             <option value="1200" selected>1.2s</option>
             <option value="2500">2.5s</option>
           </select>
-          <button class="btn-ghost btn-mini" onclick="pollLive()">刷新</button>
+          <button class="btn-ghost btn-mini" onclick="manualReconnect()" title="立即刷新并尝试重连">刷新/重连</button>
         </span>
       </div>
       <div class="sec-bd">
@@ -501,6 +520,21 @@ const state = {
   userPickedTag: false,
   suggestedTag: null,
   layout: loadLayout(),
+  conn: {
+    status: "idle",
+    source: "emberprobe",
+    code: "",
+    message: "",
+    likelyCause: "",
+    suggestedAction: "",
+    attempts: 0,
+    autoRetry: true,
+    inFlight: false,
+    retryAtMs: 0,
+    retryTimer: null,
+    countdownTimer: null,
+    studioOffline: false
+  },
   // EmberProbe 示波器 X/Y 缩放、平移、冻结状态
   scope: {
     tMin: 0, tMax: 1,
@@ -898,22 +932,149 @@ function updateZoomBadge() {
 }
 
 async function api(path, opts = {}) {
-  const r = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...opts
-  });
-  const data = await r.json();
-  if (!r.ok && !data.confirmationRequired) throw new Error(data.error || r.statusText);
+  let r;
+  try {
+    r = await fetch(path, {
+      headers: { "Content-Type": "application/json" },
+      ...opts
+    });
+  } catch (netErr) {
+    const err = new Error("无法连接本地 Power ID 工作台服务（网络中断或后台服务已停止）");
+    err.code = "STUDIO_UNREACHABLE";
+    err.likelyCause = "本地 Python 工作台 HTTP 服务未响应，可能终端任务已退出或正在重启。";
+    err.suggestedActions = ["确认 VS Code 后台任务 chassis_power_id_studio.py 正在运行，页面将自动重连。"];
+    err.retryable = true;
+    err.isNetworkError = true;
+    err.cause = netErr;
+    throw err;
+  }
+  let data = {};
+  try {
+    data = await r.json();
+  } catch (_) {
+    data = { error: r.statusText || `HTTP ${r.status}` };
+  }
+  if (!r.ok && !data.confirmationRequired) {
+    const err = new Error(data.error || r.statusText || `HTTP ${r.status}`);
+    err.code = data.code || data.diagnostic?.error?.code || `HTTP_${r.status}`;
+    err.likelyCause = data.likelyCause || data.diagnostic?.error?.likelyCause || "";
+    err.suggestedActions = Array.isArray(data.suggestedActions)
+      ? data.suggestedActions
+      : (Array.isArray(data.diagnostic?.error?.suggestedActions) ? data.diagnostic.error.suggestedActions : []);
+    err.retryable = data.retryable ?? data.diagnostic?.error?.retryable ?? true;
+    err.diagnostic = data.diagnostic || null;
+    throw err;
+  }
   return data;
 }
 
-function setStage(id, level, text) {
+function setStage(id, level, text, title = null) {
   const el = document.getElementById(id);
   if (!el) return;
   const led = el.querySelector(".led");
   if (led) led.className = "led led-" + level;
   const val = el.querySelector(".stage-v");
   if (val) val.textContent = text;
+  if (title !== null) el.title = title;
+}
+
+function clearReconnectTimers() {
+  if (state.conn.retryTimer) { clearTimeout(state.conn.retryTimer); state.conn.retryTimer = null; }
+  if (state.conn.countdownTimer) { clearInterval(state.conn.countdownTimer); state.conn.countdownTimer = null; }
+  state.conn.retryAtMs = 0;
+}
+
+function formatErrorHint(e) {
+  const code = e?.code || "CONNECT_ERROR";
+  const msg = e?.message || String(e || "未知错误");
+  const cause = e?.likelyCause || "";
+  const action = Array.isArray(e?.suggestedActions) && e.suggestedActions.length ? e.suggestedActions[0] : "";
+  const parts = [];
+  if (cause && cause !== msg) parts.push(cause);
+  if (action) parts.push("建议: " + action);
+  return { code, msg, hint: parts.join(" · ") };
+}
+
+function updateConnBanner() {
+  const banner = document.getElementById("connBanner");
+  if (!banner || IS_STATIC) return;
+  const C = state.conn;
+  const show = C.studioOffline || C.status === "error" || (C.status === "connecting" && C.attempts > 0);
+  banner.classList.toggle("hidden", !show);
+  if (!show) return;
+
+  const isReconnecting = C.status === "connecting";
+  banner.classList.toggle("reconnecting", isReconnecting);
+
+  const codeEl = document.getElementById("connCode");
+  const titleEl = document.getElementById("connTitle");
+  const reasonEl = document.getElementById("connReason");
+  const hintEl = document.getElementById("connHint");
+  const retryEl = document.getElementById("connRetryInfo");
+  const btnNow = document.getElementById("btnReconnectNow");
+  const btnAuto = document.getElementById("btnToggleAutoRetry");
+
+  codeEl.textContent = C.code || "DISCONNECTED";
+  codeEl.className = "tag " + (isReconnecting ? "b-ember" : "b-err");
+  titleEl.textContent = C.studioOffline
+    ? (isReconnecting ? "正在重连工作台服务..." : "工作台服务断开")
+    : (isReconnecting ? `正在重连 EmberProbe (第 ${C.attempts + 1} 次)...` : "Power ID 连接失败");
+  reasonEl.textContent = C.message || "未获取到板端遥测";
+  hintEl.textContent = C.suggestedAction || "";
+
+  if (isReconnecting) {
+    retryEl.textContent = "正在尝试连接...";
+  } else if (!C.autoRetry) {
+    retryEl.textContent = `已失败 ${C.attempts} 次 · 自动重连已暂停`;
+  } else if (C.retryAtMs > Date.now()) {
+    const sec = Math.max(1, Math.ceil((C.retryAtMs - Date.now()) / 1000));
+    retryEl.textContent = `已失败 ${C.attempts} 次 · ${sec}s 后自动重连`;
+  } else if (state.pollTimer) {
+    retryEl.textContent = `已失败 ${C.attempts} 次 · 轮询重试中`;
+  } else {
+    retryEl.textContent = `已失败 ${C.attempts} 次`;
+  }
+
+  if (btnNow) btnNow.disabled = isReconnecting;
+  if (btnAuto) btnAuto.textContent = C.autoRetry ? "暂停自动重连" : "开启自动重连";
+}
+
+function scheduleAutoReconnect() {
+  clearReconnectTimers();
+  const C = state.conn;
+  if (IS_STATIC || !C.autoRetry || state.pollTimer) {
+    updateConnBanner();
+    return;
+  }
+  const backoffSec = [2, 3, 5, 8, 10][Math.min(Math.max(0, C.attempts - 1), 4)];
+  C.retryAtMs = Date.now() + backoffSec * 1000;
+  updateConnBanner();
+  C.countdownTimer = setInterval(() => {
+    if (C.status === "connected" || C.status === "connecting") return;
+    updateConnBanner();
+  }, 500);
+  C.retryTimer = setTimeout(() => {
+    clearReconnectTimers();
+    const shouldResetMcp = C.attempts >= 2 && (C.attempts % 3 === 0);
+    pollLive({ resetSession: shouldResetMcp });
+  }, backoffSec * 1000);
+}
+
+function toggleAutoRetry() {
+  state.conn.autoRetry = !state.conn.autoRetry;
+  if (state.conn.autoRetry && state.conn.status === "error") {
+    scheduleAutoReconnect();
+  } else {
+    clearReconnectTimers();
+    updateConnBanner();
+  }
+}
+
+function manualReconnect() {
+  if (IS_STATIC) return;
+  clearReconnectTimers();
+  state.conn.autoRetry = true;
+  pollLive({ manual: true, resetSession: true });
 }
 
 function updatePipeline() {
@@ -932,12 +1093,17 @@ function updatePipeline() {
     const stLevel = st === 2 ? "ember led-pulse" : (st === 3 ? "ok" : (st === 1 ? "warn" : "idle"));
     setStage("st3", stLevel, `${stNames[st] || st} ${Math.round(500 / dec)}Hz ${L.progress_pct || 0}%`);
     const cons = state.live.firmwareConsistency || "unknown";
-    setStage("st4", cons === "mismatch" ? "err" : "ok", cons === "mismatch" ? "ELF 失配!" : cons);
+    setStage("st4", cons === "mismatch" ? "err" : "ok", cons === "mismatch" ? "ELF 失配!" : `MCP·${cons}`, `EmberProbe MCP 已连接 · 固件一致性: ${cons}`);
   } else if (IS_STATIC) {
     setStage("st1", "ok", "离线");
     setStage("st2", "ok", "见直方图");
     setStage("st3", "ok", "已归档");
     setStage("st4", "ok", "HTML");
+  } else if (state.conn.status === "error") {
+    const shortCode = state.conn.studioOffline ? "服务离线" : (state.conn.code || "连接失败");
+    setStage("st4", "err", shortCode, `连接失败: ${state.conn.message}${state.conn.suggestedAction ? "\n" + state.conn.suggestedAction : ""}`);
+  } else if (state.conn.status === "connecting") {
+    setStage("st4", "ember led-pulse", "重连中...", "正在通过 EmberProbe MCP 连接板端...");
   }
 
   const F = state.fit;
@@ -1011,19 +1177,69 @@ function renderLive() {
   updatePipeline();
 }
 
-async function pollLive() {
-  if (IS_STATIC) return;
+async function pollLive(opts = {}) {
+  if (IS_STATIC || state.conn.inFlight) return;
+  const manual = Boolean(opts.manual);
+  const resetSession = Boolean(opts.resetSession);
+  const wasError = state.conn.status === "error" || state.conn.studioOffline;
+
+  clearReconnectTimers();
+  state.conn.inFlight = true;
+  state.conn.status = "connecting";
+
+  const badge = document.getElementById("elfBadge");
+  const pollLed = document.getElementById("pollLed");
+  if (manual || wasError || !state.live) {
+    badge.className = "tag b-ember";
+    badge.innerHTML = `<span class="led led-ember led-pulse"></span>${wasError ? "重连中..." : "连接中..."}`;
+    badge.title = "正在通过 EmberProbe MCP 读取板端状态...";
+    if (pollLed) pollLed.className = "led led-ember led-pulse";
+    setStage("st4", "ember led-pulse", wasError ? "重连中..." : "连接中...", "正在连接 EmberProbe MCP...");
+    updateConnBanner();
+  }
+
   try {
-    state.live = await api("/api/live");
+    state.live = resetSession
+      ? await api("/api/reconnect", { method: "POST", body: "{}" })
+      : await api("/api/live");
+    state.conn.status = "connected";
+    state.conn.studioOffline = false;
+    state.conn.code = "";
+    state.conn.message = "";
+    state.conn.likelyCause = "";
+    state.conn.suggestedAction = "";
+    state.conn.attempts = 0;
     renderLive();
-    setToast("liveToast", `已刷新 ${new Date().toLocaleTimeString()}`, "ok");
+    updateConnBanner();
+    const nowTxt = new Date().toLocaleTimeString();
+    setToast("liveToast", wasError ? `已恢复连接 (${nowTxt})` : `已刷新 ${nowTxt}`, "ok");
+    if (wasError) setStatusBar(`已恢复 EmberProbe MCP 连接 (${nowTxt})`);
   } catch (e) {
-    const badge = document.getElementById("elfBadge");
-    badge.className = "tag b-warn";
-    badge.innerHTML = `<span class="led led-warn"></span>未连接`;
-    const pollLed = document.getElementById("pollLed");
-    if (pollLed) pollLed.className = "led led-warn";
-    setToast("liveToast", "读取失败: " + e.message, "err");
+    const info = formatErrorHint(e);
+    state.conn.status = "error";
+    state.conn.studioOffline = Boolean(e.isNetworkError);
+    state.conn.code = info.code;
+    state.conn.message = info.msg;
+    state.conn.likelyCause = e.likelyCause || "";
+    state.conn.suggestedAction = info.hint;
+    state.conn.attempts += 1;
+
+    badge.className = "tag b-err";
+    badge.innerHTML = `<span class="led led-err"></span>${e.isNetworkError ? "服务离线" : "连接失败"}`;
+    badge.title = `${info.code}: ${info.msg}${info.hint ? "\n" + info.hint : ""}\n点击立即重连`;
+    if (pollLed) pollLed.className = "led led-err";
+    setStage("st4", "err", e.isNetworkError ? "服务离线" : "未连接", `${info.code}: ${info.msg}${info.hint ? "\n" + info.hint : ""}`);
+    if (!state.live) {
+      document.getElementById("liveSub").innerHTML =
+        `<span style="color:var(--err)">[${escapeHtml(info.code)}] ${escapeHtml(info.msg)}</span>` +
+        (info.hint ? `<br><span style="color:var(--muted)">${escapeHtml(info.hint)}</span>` : "");
+    }
+    setToast("liveToast", `[${info.code}] ${info.msg}${info.hint ? " · " + info.hint : ""}`, "err");
+    setStatusBar(`连接失败 [${info.code}]: ${info.msg}`);
+    scheduleAutoReconnect();
+  } finally {
+    state.conn.inFlight = false;
+    updateConnBanner();
   }
 }
 
@@ -1032,18 +1248,22 @@ function togglePoll() {
   const on = document.getElementById("chkPoll").checked;
   const pollLed = document.getElementById("pollLed");
   if (on) {
+    clearReconnectTimers();
     const ms = Number(document.getElementById("selPollMs").value || 1200);
     pollLive();
-    state.pollTimer = setInterval(pollLive, ms);
+    state.pollTimer = setInterval(() => pollLive(), ms);
     if (pollLed) pollLed.className = "led led-ok led-pulse";
-  } else if (pollLed) {
-    pollLed.className = "led " + (state.live ? "led-ok" : "led-idle");
+  } else {
+    if (pollLed) pollLed.className = "led " + (state.conn.status === "error" ? "led-err" : (state.live ? "led-ok" : "led-idle"));
+    if (state.conn.status === "error" && state.conn.autoRetry) scheduleAutoReconnect();
   }
 }
 
 function renderConfirmPlanTable(plan, assignments) {
   const wrap = document.getElementById("confirmTableWrap");
-  const items = Array.isArray(plan?.writes) ? plan.writes : (Array.isArray(plan?.changes) ? plan.changes : null);
+  const items = Array.isArray(plan?.writes)
+    ? plan.writes
+    : (Array.isArray(plan?.changes) ? plan.changes : (Array.isArray(plan?.items) ? plan.items : (Array.isArray(plan?.values) ? plan.values : null)));
   const rows = items && items.length
     ? items.map(it => `<tr><td>${escapeHtml(it.variable || it.name || it.expression || "--")}</td><td style="color:var(--muted)">${escapeHtml(it.address || it.addr || "--")}</td><td>${escapeHtml(it.currentValue ?? it.oldValue ?? "--")}</td><td style="color:var(--ember-hi);font-weight:600">${escapeHtml(it.targetValue ?? it.newValue ?? it.value ?? "--")}</td></tr>`).join("")
     : Object.entries(assignments || {}).map(([k, v]) => `<tr><td>${escapeHtml(k)}</td><td style="color:var(--muted)">DWARF</td><td>--</td><td style="color:var(--ember-hi);font-weight:600">${escapeHtml(v)}</td></tr>`).join("");
@@ -1136,7 +1356,13 @@ async function pullLog() {
       bar.style.width = Math.max(8, pct) + "%";
       setToast("liveToast", st.message || `拉取 ${pct}%`, "info");
       if (st.finished) {
-        if (st.error) throw new Error(st.error);
+        if (st.error) {
+          const err = new Error(st.error);
+          err.code = st.error_code || "PULL_FAILED";
+          err.likelyCause = st.likely_cause || "";
+          err.suggestedActions = Array.isArray(st.suggested_actions) ? st.suggested_actions : [];
+          throw err;
+        }
         bar.style.width = "100%";
         state.userPickedTag = false;
         await syncFromServer(true);
@@ -1146,7 +1372,9 @@ async function pullLog() {
       }
     }
   } catch (e) {
-    setToast("liveToast", "拉取失败: " + e.message, "err");
+    const info = formatErrorHint(e);
+    setToast("liveToast", `拉取失败 [${info.code}]: ${info.msg}${info.hint ? " · " + info.hint : ""}`, "err");
+    setStatusBar(`拉取失败 [${info.code}]: ${info.msg}`);
   } finally {
     btn.disabled = false;
     setTimeout(() => wrap.classList.add("hidden"), 900);
@@ -1262,6 +1490,11 @@ async function syncFromServer(force = false) {
   if (IS_STATIC) return;
   try {
     const st = await api("/api/state");
+    if (state.conn.studioOffline) {
+      state.conn.studioOffline = false;
+      setStatusBar("本地工作台服务已恢复连接");
+      pollLive({ resetSession: true });
+    }
     if (force || st.rev !== state.rev) {
       state.rev = st.rev;
       state.runs = st.runs || [];
@@ -1274,7 +1507,18 @@ async function syncFromServer(force = false) {
       else drawAll();
       updateNextStepSuggestion();
     }
-  } catch (_) {}
+  } catch (e) {
+    if (e?.isNetworkError) {
+      const info = formatErrorHint(e);
+      state.conn.studioOffline = true;
+      state.conn.status = "error";
+      state.conn.code = info.code;
+      state.conn.message = info.msg;
+      state.conn.suggestedAction = info.hint;
+      setStage("st4", "err", "服务离线", info.msg);
+      updateConnBanner();
+    }
+  }
 }
 
 function renderRuns() {
@@ -2830,6 +3074,14 @@ class StudioContext:
                     self.jobs[job_id]["finished"] = True
                     self.jobs[job_id]["fitted"] = fitted
                     self.jobs[job_id]["file"] = out_path.name
+            except ep.EmberProbeError as exc:
+                self.log_event(actor, f"拉取失败 [{exc.code}]: {exc}")
+                with self.lock:
+                    self.jobs[job_id]["finished"] = True
+                    self.jobs[job_id]["error"] = str(exc)
+                    self.jobs[job_id]["error_code"] = exc.code
+                    self.jobs[job_id]["likely_cause"] = exc.likely_cause
+                    self.jobs[job_id]["suggested_actions"] = exc.suggested_actions
             except Exception as exc:
                 self.log_event(actor, f"拉取失败: {exc}")
                 with self.lock:
@@ -2906,6 +3158,8 @@ def make_handler(ctx: StudioContext):
                         self._send_json(job)
                 else:
                     self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+            except ep.EmberProbeError as exc:
+                self._send_json(exc.to_payload(), HTTPStatus.BAD_REQUEST)
             except Exception as exc:
                 self._send_json({"error": str(exc), "trace": traceback.format_exc(limit=3)}, HTTPStatus.BAD_REQUEST)
 
@@ -2915,6 +3169,9 @@ def make_handler(ctx: StudioContext):
                 body = self._read_json()
                 if path == "/api/fit":
                     self._send_json(ctx.fit(body))
+                elif path == "/api/reconnect":
+                    ep.reconnect()
+                    self._send_json(ep.read_live_status())
                 elif path == "/api/roles":
                     ctx.set_roles(body.get("roles", {}), actor=str(body.get("actor", "UI")))
                     self._send_json({"ok": True, "rev": ctx.rev})
@@ -2948,7 +3205,7 @@ def make_handler(ctx: StudioContext):
                 else:
                     self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             except ep.EmberProbeError as exc:
-                self._send_json({"error": str(exc), "diagnostic": exc.diagnostic}, HTTPStatus.BAD_REQUEST)
+                self._send_json(exc.to_payload(), HTTPStatus.BAD_REQUEST)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
 

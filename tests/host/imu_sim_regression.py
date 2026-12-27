@@ -495,6 +495,209 @@ int main(void)
 
 
 # ---------------------------------------------------------------------------
+# 第一部分 B：虚拟 IST8310 硅片状态机（直接编译并测试真实 user/module/ist8310/ist8310_driver.c）
+# ---------------------------------------------------------------------------
+IST8310_SIM_HARNESS = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "ist8310_middleware.h"
+#include "ist8310_driver.h"
+#include "ist8310_reg.h"
+
+typedef struct
+{
+    uint64_t time_us;
+    bool rst_high;
+    uint64_t rst_low_start_us;
+    uint64_t rst_low_duration_us;
+    uint64_t rst_high_start_us;
+    uint64_t last_write_us;
+    uint8_t regs[128];
+    int16_t raw_mag[3];
+    bool drdy;
+    bool saw_standby_before_cfg;
+    bool fail_next_bus;
+    bool corrupt_wai;
+    bool corrupt_verify_cntl1;
+    uint32_t burst_reads;
+} ist8310_silicon_t;
+
+static ist8310_silicon_t mag_chip;
+
+static void ist_power_on(void)
+{
+    memset(&mag_chip, 0, sizeof(mag_chip));
+    mag_chip.rst_high = true;
+    mag_chip.regs[IST8310_REG_WAI] = IST8310_WHO_AM_I_VALUE;
+    mag_chip.regs[IST8310_REG_CNTL1] = IST8310_CNTL1_STANDBY;
+}
+
+static void ist_encode_i16_le(uint8_t *dst, int16_t v)
+{
+    const uint16_t u = (uint16_t)v;
+    dst[0] = (uint8_t)(u & 0xFFU);
+    dst[1] = (uint8_t)(u >> 8U);
+}
+
+void ist8310_rst_set(bool high)
+{
+    if (!high && mag_chip.rst_high)
+    {
+        mag_chip.rst_low_start_us = mag_chip.time_us;
+    }
+    else if (high && !mag_chip.rst_high)
+    {
+        mag_chip.rst_low_duration_us = mag_chip.time_us - mag_chip.rst_low_start_us;
+        mag_chip.rst_high_start_us = mag_chip.time_us;
+        memset(mag_chip.regs, 0, sizeof(mag_chip.regs));
+        mag_chip.regs[IST8310_REG_WAI] = IST8310_WHO_AM_I_VALUE;
+        mag_chip.regs[IST8310_REG_CNTL1] = IST8310_CNTL1_STANDBY;
+    }
+    mag_chip.rst_high = high;
+}
+
+void ist8310_delay_us(uint32_t us)
+{
+    mag_chip.time_us += us;
+}
+
+bool ist8310_bus_read_regs(uint8_t reg, uint8_t *buf, uint16_t len)
+{
+    assert(mag_chip.rst_high);
+    assert(mag_chip.rst_low_duration_us >= IST8310_RESET_LOW_US);
+    assert(mag_chip.time_us >= mag_chip.rst_high_start_us + IST8310_RESET_HIGH_US);
+    assert(buf != NULL && len > 0U);
+
+    if (mag_chip.fail_next_bus)
+    {
+        mag_chip.fail_next_bus = false;
+        return false;
+    }
+
+    ist_encode_i16_le(&mag_chip.regs[IST8310_REG_DATAXL], mag_chip.raw_mag[0]);
+    ist_encode_i16_le(&mag_chip.regs[IST8310_REG_DATAYL], mag_chip.raw_mag[1]);
+    ist_encode_i16_le(&mag_chip.regs[IST8310_REG_DATAZL], mag_chip.raw_mag[2]);
+    mag_chip.regs[IST8310_REG_STAT1] = mag_chip.drdy ? IST8310_STAT1_DRDY_MASK : 0x00U;
+
+    for (uint16_t i = 0U; i < len; ++i)
+    {
+        const uint8_t addr = (uint8_t)((reg + i) & 0x7FU);
+        uint8_t val = mag_chip.regs[addr];
+        /* 在保留位注入噪声验证掩码回读 */
+        if (addr == IST8310_REG_CNTL2) val |= 0xF3U;
+        if (addr == IST8310_REG_AVGCNTL) val |= 0xC0U;
+        if (addr == IST8310_REG_PDCNTL) val |= 0x3FU;
+        if (addr == IST8310_REG_CNTL1) val |= 0xF0U;
+        if (addr == IST8310_REG_WAI && mag_chip.corrupt_wai) val = 0xFFU;
+        if (addr == IST8310_REG_CNTL1 && mag_chip.corrupt_verify_cntl1) val ^= 0x01U;
+        buf[i] = val;
+    }
+
+    if (reg == IST8310_REG_DATAXL && len == 6U)
+    {
+        mag_chip.burst_reads++;
+        mag_chip.drdy = false;
+    }
+    return true;
+}
+
+bool ist8310_bus_write_reg(uint8_t reg, uint8_t val)
+{
+    assert(mag_chip.rst_high);
+    assert(mag_chip.time_us >= mag_chip.rst_high_start_us + IST8310_RESET_HIGH_US);
+
+    if (mag_chip.fail_next_bus)
+    {
+        mag_chip.fail_next_bus = false;
+        return false;
+    }
+
+    if (mag_chip.last_write_us != 0U)
+    {
+        assert(mag_chip.time_us - mag_chip.last_write_us >= IST8310_WRITE_SYNC_US);
+    }
+    mag_chip.last_write_us = mag_chip.time_us;
+
+    if (reg == IST8310_REG_CNTL1 && val == IST8310_CNTL1_STANDBY)
+    {
+        mag_chip.saw_standby_before_cfg = true;
+    }
+    if (reg == IST8310_REG_CNTL2 || reg == IST8310_REG_AVGCNTL || reg == IST8310_REG_PDCNTL)
+    {
+        assert(mag_chip.regs[IST8310_REG_CNTL1] == IST8310_CNTL1_STANDBY);
+    }
+    mag_chip.regs[reg & 0x7FU] = val;
+    return true;
+}
+
+int main(void)
+{
+    ist8310_sample_t s;
+    bool ready = false;
+
+    /* 1. 未初始化前拒绝所有运行期接口 */
+    assert(!ist8310_is_live());
+    assert(ist8310_drdy(&ready) == IST8310_ERR_NOT_READY);
+    assert(ist8310_read_mag(&s) == IST8310_ERR_NOT_READY);
+    assert(ist8310_drdy(NULL) == IST8310_ERR_INVALID_ARG);
+    assert(ist8310_read_mag(NULL) == IST8310_ERR_INVALID_ARG);
+
+    /* 2. 正常冷启动初始化：RSTN 时序 + WAI + Standby 前置 + 掩码回读 */
+    ist_power_on();
+    assert(ist8310_init() == IST8310_OK);
+    assert(ist8310_is_live());
+    assert(mag_chip.saw_standby_before_cfg);
+    assert(mag_chip.regs[IST8310_REG_CNTL2] == IST8310_CNTL2_DRDY_LOW_EN);
+    assert(mag_chip.regs[IST8310_REG_AVGCNTL] == IST8310_AVG_2X);
+    assert(mag_chip.regs[IST8310_REG_PDCNTL] == IST8310_PDCNTL_NORMAL);
+    assert(mag_chip.regs[IST8310_REG_CNTL1] == IST8310_CNTL1_CONT_200HZ);
+
+    /* 3. DRDY 查询、6 字节突发解码、0.3 uT/LSB 换算与饱和标记 */
+    mag_chip.drdy = true;
+    mag_chip.raw_mag[0] = 100;
+    mag_chip.raw_mag[1] = -200;
+    mag_chip.raw_mag[2] = 300;
+    assert(ist8310_drdy(&ready) == IST8310_OK && ready);
+    assert(ist8310_read_mag(&s) == IST8310_OK && !s.saturated);
+    assert(fabsf(s.data[0] - 30.0f) < 1e-4f);
+    assert(fabsf(s.data[1] - (-60.0f)) < 1e-4f);
+    assert(fabsf(s.data[2] - 90.0f) < 1e-4f);
+    assert(ist8310_drdy(&ready) == IST8310_OK && !ready);
+
+    mag_chip.raw_mag[0] = 32767;
+    assert(ist8310_read_mag(&s) == IST8310_OK && s.saturated);
+
+    /* 4. 总线错误不覆写旧样本 */
+    s.data[0] = 12.5f;
+    mag_chip.fail_next_bus = true;
+    assert(ist8310_read_mag(&s) == IST8310_ERR_BUS);
+    assert(s.data[0] == 12.5f);
+
+    /* 5. 故障注入：错误 WAI / 回读不匹配 / I2C 失败 */
+    ist_power_on();
+    mag_chip.corrupt_wai = true;
+    assert(ist8310_init() == IST8310_ERR_CHIP_ID && !ist8310_is_live());
+
+    ist_power_on();
+    mag_chip.corrupt_verify_cntl1 = true;
+    assert(ist8310_init() == IST8310_ERR_VERIFY && !ist8310_is_live());
+
+    ist_power_on();
+    mag_chip.fail_next_bus = true;
+    assert(ist8310_init() == IST8310_ERR_BUS && !ist8310_is_live());
+
+    puts("IST8310 硅片状态机仿真: RSTN时序/WAI/Standby前置/掩码回读/200Hz突发/饱和/故障注入全部通过");
+    return 0;
+}
+'''
+
+
+# ---------------------------------------------------------------------------
 # 刚体四元数物理工具（float64 地面真值）
 # ---------------------------------------------------------------------------
 def quat_mul(q1, q2):
@@ -626,6 +829,8 @@ def build_vqf_lib(tmpdir: Path, name: str, cmsis_objs: list[str], extra_defs: li
     lib.setBiasEstimate.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_float]
     lib.setTauAcc.argtypes = [ctypes.c_float]
     lib.getRestDetected.restype = ctypes.c_bool
+    lib.getMagDistDetected.restype = ctypes.c_bool
+    lib.getDelta.restype = ctypes.c_float
     return lib, f3, f4
 
 
@@ -839,6 +1044,69 @@ def run_vqf_physics_suite(tmpdir: Path, cmsis_pic_objs: list[str]) -> None:
     assert err_100rev < 0.02, f"100 圈纯陀螺小角积分比例误差过大: {err_100rev:.5f}°"
     print(f"场景5b 直通保护与小角精度: tau<Ts/2 roll={r_pt:.3f}°, |q9D|-1={q9_norm_err:.2e}, 100圈误差={err_100rev:.5f}° 通过")
 
+    # ---- 场景 5c：VQF 9D 磁力计航向抑制漂移 + 磁场干扰抑制 + 无磁样本等价 6D ----
+    b_earth = (0.0, 32.0, -36.0)  # ENU 典型中纬度地磁场（uT，磁倾角 ~48.4°）
+
+    # 5c-1：无磁力计更新时，9D 模式下 getQuat9D() 严格等价 getQuat6D()（故障脱机降级安全）
+    lib_mixed.initVqf(0.001, 0.0025, 0.005)
+    for _ in range(500):
+        lib_mixed.updateGyr(f3(0.0, 0.0, 0.5))
+        lib_mixed.updateAcc(f3(0.0, 0.0, 9.80665))
+    q6_deg = f4()
+    q9_deg = f4()
+    lib_mixed.getQuat6D(q6_deg)
+    lib_mixed.getQuat9D(q9_deg)
+    assert max(abs(q6_deg[i] - q9_deg[i]) for i in range(4)) < 1e-6, "无磁样本时 getQuat9D 未等价 getQuat6D"
+
+    # 5c-2：存在未标定 Z 轴陀螺残差零偏（+0.004 rad/s ≈ 0.23°/s）持续 60 s，6D 线性漂移 ~13.8°，
+    # 9D 经一阶磁力计修正（tauMag=9 s，理论稳态滞后 ω_bias*tauMag ≈ 2.06°）将航向误差稳定约束在有界区间。
+    lib_mixed.initVqf(0.001, 0.0025, 0.005)
+    q_true = quat_from_euler(0.0, 0.0, math.radians(35.0))
+    z_bias_err = 0.004  # ~0.229 deg/s，60 s 6D 累计漂移 ~13.75°
+    for step in range(60000):  # 60 s @ 1 kHz
+        t = step * 0.001
+        omega_true = (0.0, 0.0, 0.8 * math.sin(0.9 * t))  # 持续角速度激励以建立参考磁场
+        q_true = integrate_true_quat(q_true, omega_true, 0.001)
+        lib_mixed.updateGyr(f3(omega_true[0], omega_true[1], omega_true[2] + z_bias_err))
+        if (step * 400) // 1000 != ((step - 1) * 400) // 1000 or step == 0:
+            g_body = quat_rotate(quat_conj(q_true), (0.0, 0.0, 9.80665))
+            lib_mixed.updateAcc(f3(*g_body))
+        if step % 5 == 0:  # 200 Hz IST8310
+            m_body = quat_rotate(quat_conj(q_true), b_earth)
+            lib_mixed.updateMag(f3(*m_body))
+
+    q6_end = f4()
+    q9_end = f4()
+    lib_mixed.getQuat6D(q6_end)
+    lib_mixed.getQuat9D(q9_end)
+    true_yaw = quat_to_euler_deg(q_true)[2]
+    yaw6_err = abs(wrap_deg(quat_to_euler_deg(tuple(q6_end))[2] - (true_yaw - 35.0)))
+    yaw9_err = abs(wrap_deg(quat_to_euler_deg(tuple(q9_end))[2] - true_yaw))
+    assert yaw6_err > 12.0, f"6D 预期应体现 Z 轴零偏漂移: {yaw6_err:.2f}°"
+    assert yaw9_err < 2.6, f"9D 未有效抑制航向漂移: yaw9_err={yaw9_err:.2f}°"
+    assert not lib_mixed.getMagDistDetected(), "无干扰稳态下不应误报磁场干扰"
+
+    # 5c-3：突加 120 uT 强磁场干扰持续 4 s，验证 VQF 检出干扰并保持 9D 航向不跳偏
+    dist_detected = False
+    for step in range(4000):
+        omega_true = (0.0, 0.0, 0.5)
+        q_true = integrate_true_quat(q_true, omega_true, 0.001)
+        lib_mixed.updateGyr(f3(*omega_true))
+        if (step * 400) // 1000 != ((step - 1) * 400) // 1000:
+            g_body = quat_rotate(quat_conj(q_true), (0.0, 0.0, 9.80665))
+            lib_mixed.updateAcc(f3(*g_body))
+        if step % 5 == 0:
+            m_body = quat_rotate(quat_conj(q_true), b_earth)
+            lib_mixed.updateMag(f3(m_body[0] + 120.0, m_body[1] - 80.0, m_body[2] + 50.0))
+            if lib_mixed.getMagDistDetected():
+                dist_detected = True
+
+    lib_mixed.getQuat9D(q9_end)
+    yaw9_dist_err = abs(wrap_deg(quat_to_euler_deg(tuple(q9_end))[2] - quat_to_euler_deg(q_true)[2]))
+    assert dist_detected, "120 uT 强干扰下应触发 getMagDistDetected()"
+    assert yaw9_dist_err < 4.0, f"强磁干扰下 9D 航向被拉偏: {yaw9_dist_err:.2f}°"
+    print(f"场景5c VQF 9D航向与抗磁干扰: 6D漂移={yaw6_err:.2f}° vs 9D误差={yaw9_err:.2f}°, 干扰期9D误差={yaw9_dist_err:.2f}° 通过")
+
 
 # ---------------------------------------------------------------------------
 # 第三部分：bmi088_driver.c + VQF 闭环 DRDY 时序验证（证明先查 DRDY 再读 ACC 生效）
@@ -1014,6 +1282,20 @@ def main() -> None:
         ], check=True)
         subprocess.run([str(bmi_bin)], check=True)
 
+        # 1b. 编译运行 IST8310 硅片状态机仿真
+        ist_src = tmpdir / "ist8310_sim.c"
+        ist_bin = tmpdir / "ist8310_sim"
+        ist_src.write_text(IST8310_SIM_HARNESS)
+        subprocess.run([
+            "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-pie", "-no-pie",
+            "-I", str(ROOT / "user/module/ist8310"),
+            str(ist_src),
+            str(ROOT / "user/module/ist8310/ist8310_driver.c"),
+            "-lm", "-o", str(ist_bin),
+        ], check=True)
+        subprocess.run([str(ist_bin)], check=True)
+
         # 2. 编译运行 VQF + CMSIS-DSP 物理仿真（场景 1~5）
         cmsis_pic_objs = compile_cmsis_objs(tmpdir, pic=True)
         run_vqf_physics_suite(tmpdir, cmsis_pic_objs)
@@ -1065,12 +1347,12 @@ def main() -> None:
         )
         (drdy_dir / "main.h").write_text(
             "#include <stdint.h>\n"
+            "#define DRDY_IST8310_Pin ((uint16_t)0x0008U)\n"
             "#define INT1_ACCEL_Pin ((uint16_t)0x0010U)\n"
             "#define INT1_GRYO_Pin  ((uint16_t)0x0020U)\n"
         )
         (drdy_dir / "user_dwt.h").write_text("#include <stdint.h>\nuint32_t dwt_get_cycles(void);\n")
         drdy_test_src = drdy_dir / "drdy_test.c"
-        drdy_bin = drdy_dir / "drdy_test"
         drdy_test_src.write_text(r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -1079,6 +1361,7 @@ def main() -> None:
 #include "FreeRTOS.h"
 #include "task.h"
 #include "cmsis_os2.h"
+#include "bias_config.h"
 #include "main.h"
 #include "ins_drdy.h"
 
@@ -1126,20 +1409,28 @@ int main(void)
     mock_cycles = 12345U;
     HAL_GPIO_EXTI_Callback(INT1_GRYO_Pin);
     HAL_GPIO_EXTI_Callback(INT1_ACCEL_Pin);
-    assert(flag_set_calls == 0U && !ins_drdy_take_accel());
+    HAL_GPIO_EXTI_Callback(DRDY_IST8310_Pin);
+    assert(flag_set_calls == 0U && !ins_drdy_take_accel() && !ins_drdy_take_mag());
 
     /* 2. 绑定任务 A 后：超时返回 false，不改写输出时间戳 */
     ins_drdy_bind_current_task();
     assert(!ins_drdy_wait_gyro(5U, &cycles) && cycles == 999U);
 
-    /* 3. 陀螺 DRDY 锁存精确 DWT 周期戳并唤醒；加速度 DRDY 原子置位且只消费一次 */
+    /* 3. 陀螺 DRDY 锁存精确 DWT 周期戳并唤醒；加速度与磁力计 DRDY 原子置位且只消费一次 */
     mock_cycles = 168000U;
     HAL_GPIO_EXTI_Callback(INT1_GRYO_Pin);
     HAL_GPIO_EXTI_Callback(INT1_ACCEL_Pin);
+    HAL_GPIO_EXTI_Callback(DRDY_IST8310_Pin);
     assert(flag_set_calls == 1U);
     assert(ins_drdy_wait_gyro(5U, &cycles) && cycles == 168000U);
     assert(ins_drdy_take_accel());
     assert(!ins_drdy_take_accel());
+#if INS_MAG_ENABLE != 0U
+    assert(ins_drdy_take_mag());
+    assert(!ins_drdy_take_mag());
+#else
+    assert(!ins_drdy_take_mag());
+#endif
 
     /* 4. 误调用其他线程解绑不得清掉已绑定线程；本线程解绑后 ISR 静默忽略 */
     current_thread = &dummy_task_b;
@@ -1152,22 +1443,27 @@ int main(void)
     ins_drdy_unbind_current_task();
     HAL_GPIO_EXTI_Callback(INT1_GRYO_Pin);
     HAL_GPIO_EXTI_Callback(INT1_ACCEL_Pin);
-    assert(flag_set_calls == 2U && !ins_drdy_take_accel());
+    HAL_GPIO_EXTI_Callback(DRDY_IST8310_Pin);
+    assert(flag_set_calls == 2U && !ins_drdy_take_accel() && !ins_drdy_take_mag());
     assert(crit_depth == 0U && isr_crit_depth == 0U);
-    puts("场景7 ins_drdy EXTI 同步桥接: 启动前静默/时间戳锁存/加计原子消费/超时/安全解绑 通过");
+    printf("场景7 ins_drdy EXTI 同步桥接(INS_MAG_ENABLE=%u): 启动前静默/时间戳锁存/加计与磁力计消费/超时/解绑 通过\n",
+           (unsigned)INS_MAG_ENABLE);
     return 0;
 }
 ''')
-        subprocess.run([
-            "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-pie", "-no-pie",
-            "-I", str(drdy_dir),
-            "-I", str(ROOT / "user/control/imu"),
-            str(drdy_test_src),
-            str(ROOT / "user/control/imu/ins_drdy.c"),
-            "-o", str(drdy_bin),
-        ], check=True)
-        subprocess.run([str(drdy_bin)], check=True)
+        for mag_en in (0, 1):
+            drdy_bin_mode = drdy_dir / f"drdy_test_{mag_en}"
+            subprocess.run([
+                "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-pie", "-no-pie",
+                f"-DINS_MAG_ENABLE={mag_en}U",
+                "-I", str(drdy_dir),
+                "-I", str(ROOT / "user/control/imu"),
+                str(drdy_test_src),
+                str(ROOT / "user/control/imu/ins_drdy.c"),
+                "-o", str(drdy_bin_mode),
+            ], check=True)
+            subprocess.run([str(drdy_bin_mode)], check=True)
 
 
 if __name__ == "__main__":

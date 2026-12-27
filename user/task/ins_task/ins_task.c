@@ -1,6 +1,8 @@
 /* CubeMX 创建说明：姿态常驻线程，名称 ins_task，入口 INS_Task，优先级 osPriorityHigh，栈 2048 字节（512 字）。
  * 硬件同步：由 BMI088 INT3 (PC5 / EXTI9_5, 1 kHz) 与 INT1 (PC4 / EXTI4, 400 Hz) 驱动采样，
  * SPI1 为 16 分频（5.25 MHz）整帧阻塞突发读；等待超时 5 ms 兜底，不喂 WATCH_IMU 以触发 100 ms 过期保护。
+ * 磁力计与 9D 融合：默认 INS_VQF_USE_9D == 0U 时走纯 6D 链路且不访问 I2C3/IST8310；
+ * 置 INS_VQF_USE_9D == 1U 时启用 IST8310 (I2C3 400 kHz, PG3 / EXTI3, 200 Hz) 与 VQF 9D（异常自动降级 6D）。
  * CAL_ON_STARTUP 非零时，由 Calib_TaskStart 动态创建一次性校准线程，本任务等待交接后再绑定 DRDY 中断。
  */
 //
@@ -23,6 +25,9 @@
 #if IMU_THERMAL_ID_ENABLE != 0U
 #include "thermal_id_task.h"
 #endif
+#if INS_MAG_ENABLE != 0U
+#include "ist8310_driver.h"
+#endif
 #include "heater.h"
 #include "ins_drdy.h"
 #include "user_dwt.h"
@@ -36,6 +41,12 @@
 /* DWT 实测陀螺积分步长合法窗口（微秒）：超出范围回退名义周期 VQF_GYR_DT，防止首拍或断点造成过大积分。 */
 #define INS_DT_MIN_US         200U
 #define INS_DT_MAX_US         20000U
+#if INS_MAG_ENABLE != 0U
+/* IST8310 启动最大重试次数、运行期连续总线错脱机门限及最小有效磁场模长（uT）。 */
+#define INS_MAG_INIT_RETRIES  2U
+#define INS_MAG_ERR_LIMIT     10U
+#define INS_MAG_MIN_NORM_UT   1e-3f
+#endif
 
 static float attitude_quaternion[4];
 static vqf_real_t gyro_bias[CAL_AXES];
@@ -43,9 +54,20 @@ static vqf_real_t gyro_bias_sigma;
 static float imu_temperature_c;
 static bool heater_ok;
 static ins_raw_t ins_raw_snapshot;
+#if INS_MAG_ENABLE != 0U
+static bool mag_online;
+static uint8_t mag_err_streak;
+#endif
+#if INS_VQF_USE_9D != 0U
+static bool vqf_mag_dist_detected;
+#endif
 
 static void quat_to_euler(const float *q, float *euler);
 static bool startup_ready(void);
+#if INS_MAG_ENABLE != 0U
+static bool ist8310_startup_init(void);
+static void mag_apply_calibration(const float raw_ut[3], float out_ut[3]);
+#endif
 
 void INS_Task(void *argument)
 {
@@ -63,8 +85,18 @@ void INS_Task(void *argument)
         }
     }
 
+#if INS_VQF_USE_9D != 0U
+    initVqf(VQF_GYR_DT, VQF_ACC_DT, VQF_MAG_DT);
+    vqf_mag_dist_detected = getMagDistDetected();
+#else
     initVqf(VQF_GYR_DT, VQF_ACC_DT, 0.0f);
+#endif
     setBiasEstimate(gyro_bias, gyro_bias_sigma);
+#if INS_MAG_ENABLE != 0U
+    /* INS_Task 独占 I2C3/IST8310：初始化失败不阻塞主循环，9D 模式下 delta=0 自动等价退化为 6D。 */
+    mag_err_streak = 0U;
+    mag_online = ist8310_startup_init();
+#endif
 #if IMU_THERMAL_ID_ENABLE != 0U
     (void)ThermalId_TaskStart();
 #endif
@@ -81,6 +113,8 @@ void INS_Task(void *argument)
 
         const bool gyro_drdy = ins_drdy_wait_gyro(INS_DRDY_TIMEOUT_MS, &gyro_cycles);
         const uint32_t now_tick = osKernelGetTickCount();
+        const bool poll_fallback = first_beat || !gyro_drdy;
+        first_beat = false;
 
         if (gyro_drdy)
         {
@@ -125,14 +159,13 @@ void INS_Task(void *argument)
 
         /* 优先消费 PC4 硬件 EXTI 标志直接读加速度计；仅在初始化首拍或超时兜底时经 SPI 查 ACC_STATUS。 */
         accel_ready = ins_drdy_take_accel();
-        if (!accel_ready && (first_beat || !gyro_drdy))
+        if (!accel_ready && poll_fallback)
         {
             if (bmi088_accel_drdy(&accel_ready) != BMI088_OK)
             {
                 accel_ready = false;
             }
         }
-        first_beat = false;
 
         if (accel_ready)
         {
@@ -153,6 +186,74 @@ void INS_Task(void *argument)
                 updateAcc(accel_sample.data);
             }
         }
+
+#if INS_MAG_ENABLE != 0U
+        /* 磁力计 200 Hz 采样：优先消费 PG3 EXTI3 标志；仅首拍或陀螺超时兜底时经 I2C3 查 STAT1。
+         * 连续总线错超限时主动脱机，避免 I2C3 故障拖慢 1 kHz 陀螺主环。 */
+        if (mag_online)
+        {
+            bool mag_ready = ins_drdy_take_mag();
+            if (!mag_ready && poll_fallback)
+            {
+                if (ist8310_drdy(&mag_ready) != IST8310_OK)
+                {
+                    mag_ready = false;
+                    if (++mag_err_streak >= INS_MAG_ERR_LIMIT)
+                    {
+                        mag_online = false;
+                    }
+                }
+            }
+
+            if (mag_ready)
+            {
+                ist8310_sample_t mag_sample;
+                if (ist8310_read_mag(&mag_sample) == IST8310_OK)
+                {
+                    float mag_cal[3];
+                    mag_err_streak = 0U;
+                    mag_apply_calibration(mag_sample.data, mag_cal);
+
+                    const float mag_norm_sq = mag_cal[0] * mag_cal[0]
+                                            + mag_cal[1] * mag_cal[1]
+                                            + mag_cal[2] * mag_cal[2];
+                    const bool mag_valid = !mag_sample.saturated
+                                        && isfinite(mag_cal[0])
+                                        && isfinite(mag_cal[1])
+                                        && isfinite(mag_cal[2])
+                                        && (mag_norm_sq >= (INS_MAG_MIN_NORM_UT * INS_MAG_MIN_NORM_UT));
+
+                    const int32_t lock = osKernelLock();
+                    if (lock >= 0)
+                    {
+                        ins_raw_snapshot.mag[0] = mag_cal[0];
+                        ins_raw_snapshot.mag[1] = mag_cal[1];
+                        ins_raw_snapshot.mag[2] = mag_cal[2];
+                        ins_raw_snapshot.mag_tick = now_tick;
+                        ins_raw_snapshot.mag_saturated = mag_sample.saturated;
+                        ins_raw_snapshot.mag_valid = mag_valid;
+                        ins_raw_snapshot.mag_seq++;
+                    }
+                    if (lock == 0)
+                    {
+                        (void)osKernelRestoreLock(lock);
+                    }
+
+#if INS_VQF_USE_9D != 0U
+                    if (mag_valid)
+                    {
+                        updateMag(mag_cal);
+                        vqf_mag_dist_detected = getMagDistDetected();
+                    }
+#endif
+                }
+                else if (++mag_err_streak >= INS_MAG_ERR_LIMIT)
+                {
+                    mag_online = false;
+                }
+            }
+        }
+#endif
 
         /* 仅在温控周期到达时读取片上温度，避免 1 kHz 重复轮询 0.78 Hz 更新的温度寄存器。 */
         const uint32_t heater_elapsed_ticks = now_tick - last_heater_tick;
@@ -189,7 +290,11 @@ void INS_Task(void *argument)
             float euler_degrees[3];
             float current_gyro_bias[CAL_AXES];
 
+#if INS_VQF_USE_9D != 0U
+            getQuat9D(attitude_quaternion);
+#else
             getQuat6D(attitude_quaternion);
+#endif
             quat_to_euler(attitude_quaternion, euler_degrees);
             (void)getBiasEstimate(current_gyro_bias);
 
@@ -270,3 +375,28 @@ static void quat_to_euler(const float *q, float *euler)
     euler[2] = atan2f(2.0f * (q[0] * q[3] + q[1] * q[2]),
                       1.0f - 2.0f * (q[2] * q[2] + q[3] * q[3])) * RAD_TO_DEG;
 }
+
+#if INS_MAG_ENABLE != 0U
+static bool ist8310_startup_init(void)
+{
+    for (uint32_t attempt = 0U; attempt < INS_MAG_INIT_RETRIES; ++attempt)
+    {
+        if (ist8310_init() == IST8310_OK)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void mag_apply_calibration(const float raw_ut[3], float out_ut[3])
+{
+    const float dx = raw_ut[0] - MAG_HARD_IRON_X;
+    const float dy = raw_ut[1] - MAG_HARD_IRON_Y;
+    const float dz = raw_ut[2] - MAG_HARD_IRON_Z;
+
+    out_ut[0] = MAG_ALIGN_SOFT_00 * dx + MAG_ALIGN_SOFT_01 * dy + MAG_ALIGN_SOFT_02 * dz;
+    out_ut[1] = MAG_ALIGN_SOFT_10 * dx + MAG_ALIGN_SOFT_11 * dy + MAG_ALIGN_SOFT_12 * dz;
+    out_ut[2] = MAG_ALIGN_SOFT_20 * dx + MAG_ALIGN_SOFT_21 * dy + MAG_ALIGN_SOFT_22 * dz;
+}
+#endif

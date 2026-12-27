@@ -38,6 +38,11 @@ add_executable(${CMAKE_PROJECT_NAME}
         user/module/bmi088/bmi088_middleware.c
         user/module/bmi088/bmi088_middleware.h
         user/module/bmi088/bmi088_reg.h
+        user/module/ist8310/ist8310_driver.c
+        user/module/ist8310/ist8310_driver.h
+        user/module/ist8310/ist8310_middleware.c
+        user/module/ist8310/ist8310_middleware.h
+        user/module/ist8310/ist8310_reg.h
         user/algorithm/vqf/vqf.c
         user/algorithm/vqf/vqf.h
         user/control/imu/bias_config.h
@@ -148,6 +153,8 @@ endif()
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
         ${CMAKE_SOURCE_DIR}/user/module/bmi088/bmi088_driver.c
         ${CMAKE_SOURCE_DIR}/user/module/bmi088/bmi088_middleware.c
+        ${CMAKE_SOURCE_DIR}/user/module/ist8310/ist8310_driver.c
+        ${CMAKE_SOURCE_DIR}/user/module/ist8310/ist8310_middleware.c
         ${CMAKE_SOURCE_DIR}/user/algorithm/vqf/vqf.c
         ${CMAKE_SOURCE_DIR}/user/calib/imu_calib/calibration.c
         ${CMAKE_SOURCE_DIR}/user/calib/imu_calib/calibration_session.c
@@ -180,6 +187,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
         ${CMAKE_SOURCE_DIR}/user/algorithm/pid
         ${CMAKE_SOURCE_DIR}/user/algorithm/vqf
         ${CMAKE_SOURCE_DIR}/user/module/bmi088
+        ${CMAKE_SOURCE_DIR}/user/module/ist8310
         ${CMAKE_SOURCE_DIR}/user/module/motor
         ${CMAKE_SOURCE_DIR}/user/module/remote
         ${CMAKE_SOURCE_DIR}/user/control/uart

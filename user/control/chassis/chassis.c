@@ -597,8 +597,16 @@ static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_comm
         behavior = CHASSIS_BEHAVIOR_HOLD;
     }
 
-    /* 依赖世界系的行为：全自动仅要求世界航向新鲜对齐（不因本地 IMU 异常拉停），遥控等模式仍要求本地 IMU 有效。 */
-    const bool heading_ready = (mode == CHASSIS_AUTO) ? feedback->heading_aligned : feedback->imu_valid;
+    const bool spin_behavior = behavior == CHASSIS_BEHAVIOR_SPIN_SLOW
+        || behavior == CHASSIS_BEHAVIOR_SPIN_FAST
+        || behavior == CHASSIS_BEHAVIOR_SPIN_VARIABLE;
+    /* 遥控小陀螺优先用云台相对角（0x320）解算平移，规避底盘陀螺高速积分漂移；云台离线时回退底盘 IMU。 */
+    const bool use_gimbal_spin = (mode != CHASSIS_AUTO) && spin_behavior && feedback->gimbal_online;
+
+    /* 依赖航向基准的行为：全自动要求世界航向对齐；遥控小陀螺云台在线用云台系、离线回退底盘 IMU；其余要求底盘 IMU 有效。 */
+    const bool heading_ready = (mode == CHASSIS_AUTO)
+        ? feedback->heading_aligned
+        : (use_gimbal_spin || feedback->imu_valid);
     if (behavior != CHASSIS_BEHAVIOR_STOP && behavior != CHASSIS_BEHAVIOR_HOLD && behavior != CHASSIS_BEHAVIOR_DIRECT
         && behavior != CHASSIS_BEHAVIOR_GIMBAL_FOLLOW && !heading_ready)
     {
@@ -606,6 +614,9 @@ static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_comm
     }
 
     update_spin_watchdog(behavior, feedback);
+
+    /* 云台系相对底盘方向与世界系相反，取 -gimbal_yaw_angle 复用同一旋转公式。 */
+    const float spin_yaw = use_gimbal_spin ? -feedback->gimbal_yaw_angle : feedback->chassis_yaw;
 
     switch (behavior)
     {
@@ -641,8 +652,8 @@ static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_comm
 
     case CHASSIS_BEHAVIOR_SPIN_SLOW:
     {
-        const float cos_yaw = cosf(feedback->chassis_yaw);
-        const float sin_yaw = sinf(feedback->chassis_yaw);
+        const float cos_yaw = cosf(spin_yaw);
+        const float sin_yaw = sinf(spin_yaw);
         target->vx = cos_yaw * request.vx + sin_yaw * request.vy;
         target->vy = -sin_yaw * request.vx + cos_yaw * request.vy;
         target->wz = CHASSIS_SPIN_SLOW_RATIO * (spin_forward ? CHASSIS_MAX_ANGULAR_RAD_S : -CHASSIS_MAX_ANGULAR_RAD_S);
@@ -651,8 +662,8 @@ static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_comm
 
     case CHASSIS_BEHAVIOR_SPIN_FAST:
     {
-        const float cos_yaw = cosf(feedback->chassis_yaw);
-        const float sin_yaw = sinf(feedback->chassis_yaw);
+        const float cos_yaw = cosf(spin_yaw);
+        const float sin_yaw = sinf(spin_yaw);
         target->vx = cos_yaw * request.vx + sin_yaw * request.vy;
         target->vy = -sin_yaw * request.vx + cos_yaw * request.vy;
         target->wz = CHASSIS_SPIN_FAST_RATIO * (spin_forward ? CHASSIS_MAX_ANGULAR_RAD_S : -CHASSIS_MAX_ANGULAR_RAD_S);
@@ -661,8 +672,8 @@ static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_comm
 
     case CHASSIS_BEHAVIOR_SPIN_VARIABLE:
     {
-        const float cos_yaw = cosf(feedback->chassis_yaw);
-        const float sin_yaw = sinf(feedback->chassis_yaw);
+        const float cos_yaw = cosf(spin_yaw);
+        const float sin_yaw = sinf(spin_yaw);
         target->vx = cos_yaw * request.vx + sin_yaw * request.vy;
         target->vy = -sin_yaw * request.vx + cos_yaw * request.vy;
         spin_phase += spin_phase_step;

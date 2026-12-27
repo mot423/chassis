@@ -21,4 +21,7 @@ bool ins_drdy_wait_gyro(uint32_t timeout_ms, uint32_t *gyro_cycles_out);
 /* 原子读取并清除挂起的硬件加速度计 DRDY 标志（400 Hz PC4 EXTI 置位）。 */
 bool ins_drdy_take_accel(void);
 
+/* 原子读取并清除挂起的硬件磁力计 DRDY 标志（200 Hz PG3 EXTI3 置位；INS_MAG_ENABLE == 0U 时恒返回 false）。 */
+bool ins_drdy_take_mag(void);
+
 #endif /* INS_DRDY_H */
