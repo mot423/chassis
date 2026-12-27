@@ -7,6 +7,7 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "bmi088_driver.h"
 #include "bias_config.h"
@@ -15,11 +16,13 @@
 #include "cmsis_os2.h"
 #include "buzzer.h"
 #include "heater.h"
+#include "imu_calib_config.h"
 #include "ins_drdy.h"
 
-/* DRDY 硬件中断单拍等待超时与持续失联判定阈值（毫秒）。 */
-#define CALIB_DRDY_TIMEOUT_MS 5U
-#define CALIB_GYRO_STALL_MS   100U
+/* DRDY 硬件中断单拍等待超时、持续失联判定阈值与遥测节流间隔（毫秒）。 */
+#define CALIB_DRDY_TIMEOUT_MS     5U
+#define CALIB_GYRO_STALL_MS       100U
+#define CALIB_LIVE_SYNC_PERIOD_MS 50U
 
 static bool calibration_ready;
 static bool calibration_failed;
@@ -30,11 +33,109 @@ static cal_session_cfg_t calibration_config;
 static cal_session_t calibration_session;
 
 #if CAL_ON_STARTUP != 0U
+_Static_assert(sizeof(imu_calib_live_t) == 68U, "静止零偏遥测块须为 68 字节");
+imu_calib_live_t imu_calib_live;
+
 static const osThreadAttr_t calib_attributes = {
     .name = "calib_task",
     .stack_size = 2048U,
     .priority = osPriorityAboveNormal,
 };
+
+static float calib_live_max_sigma(uint32_t count, const float m2[CAL_AXES])
+{
+    if (count < 2U)
+    {
+        return 0.0f;
+    }
+    const float denom = (float)(count - 1U);
+    float max_std = 0.0f;
+    for (uint32_t axis = 0U; axis < CAL_AXES; ++axis)
+    {
+        const float var = m2[axis] / denom;
+        max_std = fmaxf(max_std, sqrtf(fmaxf(var, 0.0f)));
+    }
+    return max_std;
+}
+
+static void calib_live_reset(void)
+{
+    memset(&imu_calib_live, 0, sizeof(imu_calib_live));
+    imu_calib_live.target_temp_c = TEMP_TARGET_C;
+    imu_calib_live.sample_target = CAL_SAMPLES;
+    imu_calib_live.stable_target = 2U * TEMP_STABLE_N;
+    imu_calib_live.stage = (uint8_t)IMU_CALIB_STAGE_IDLE;
+    imu_calib_live.last_status = (uint8_t)CAL_BUSY;
+}
+
+static void calib_live_sync_session(uint32_t now_tick, bool have_temp, cal_status_t status)
+{
+    const cal_session_state_t st = cal_session_state(&calibration_session);
+    const gyro_cal_t *gc = &calibration_session.gyro_cal;
+    const uint32_t stable_target = (calibration_config.stable_n > 0U)
+        ? (2U * calibration_config.stable_n) : 1U;
+    uint32_t stable_eff = calibration_session.stable_n;
+    if (calibration_session.has_ref_temp)
+    {
+        stable_eff += calibration_config.stable_n;
+    }
+    if (stable_eff > stable_target)
+    {
+        stable_eff = stable_target;
+    }
+
+    imu_calib_live.tick_ms = now_tick;
+    if (have_temp && isfinite(sensor_temp_c))
+    {
+        imu_calib_live.temp_c = sensor_temp_c;
+    }
+    imu_calib_live.target_temp_c = calibration_config.target_c;
+    imu_calib_live.stable_n = stable_eff;
+    imu_calib_live.stable_target = stable_target;
+    imu_calib_live.sample_count = gc->gyr_n;
+    imu_calib_live.sample_target = calibration_config.stationary.samples;
+    imu_calib_live.last_status = (uint8_t)status;
+
+    if (st == CAL_SESSION_WARMUP)
+    {
+        imu_calib_live.stage = (uint8_t)IMU_CALIB_STAGE_WARMUP;
+        imu_calib_live.progress_pct = 5U + (stable_eff * 35U) / stable_target;
+    }
+    else if (st == CAL_SESSION_SAMPLE)
+    {
+        imu_calib_live.stage = (uint8_t)IMU_CALIB_STAGE_SAMPLE;
+        const uint32_t target = (calibration_config.stationary.samples > 0U)
+            ? calibration_config.stationary.samples : 1U;
+        uint32_t sample_pct = (gc->gyr_n * 60U) / target;
+        if (sample_pct > 60U)
+        {
+            sample_pct = 60U;
+        }
+        imu_calib_live.progress_pct = 40U + sample_pct;
+        imu_calib_live.bias_x = gc->gyr_mean[0];
+        imu_calib_live.bias_y = gc->gyr_mean[1];
+        imu_calib_live.bias_z = gc->gyr_mean[2];
+        imu_calib_live.gyr_std_max = calib_live_max_sigma(gc->gyr_n, gc->gyr_m2);
+        imu_calib_live.acc_std_max = calib_live_max_sigma(gc->acc_n, gc->acc_m2);
+        if (gc->temp_count > 0U)
+        {
+            imu_calib_live.ref_temp_c = gc->temp_mean;
+        }
+    }
+    else if (st == CAL_SESSION_DONE)
+    {
+        imu_calib_live.stage = (uint8_t)IMU_CALIB_STAGE_DONE;
+        imu_calib_live.progress_pct = 100U;
+        imu_calib_live.gyr_std_max = calib_live_max_sigma(gc->gyr_n, gc->gyr_m2);
+        imu_calib_live.acc_std_max = calib_live_max_sigma(gc->acc_n, gc->acc_m2);
+    }
+    else if (st == CAL_SESSION_FAIL)
+    {
+        imu_calib_live.stage = (uint8_t)IMU_CALIB_STAGE_FAIL;
+        imu_calib_live.gyr_std_max = calib_live_max_sigma(gc->gyr_n, gc->gyr_m2);
+        imu_calib_live.acc_std_max = calib_live_max_sigma(gc->acc_n, gc->acc_m2);
+    }
+}
 #endif
 
 static bool run_gyro_cal(void);
@@ -53,6 +154,32 @@ void Calib_Task(void *argument)
             heater_stop();
         }
     }
+#if CAL_ON_STARTUP != 0U
+    else
+    {
+        imu_calib_live.stage = (uint8_t)IMU_CALIB_STAGE_FAIL;
+        imu_calib_live.last_status = (uint8_t)CAL_INVALID;
+    }
+
+    if (success)
+    {
+        imu_calib_live.stage = (uint8_t)IMU_CALIB_STAGE_DONE;
+        imu_calib_live.progress_pct = 100U;
+        imu_calib_live.last_status = (uint8_t)CAL_OK;
+        imu_calib_live.ready = 1U;
+        imu_calib_live.failed = 0U;
+    }
+    else
+    {
+        imu_calib_live.stage = (uint8_t)IMU_CALIB_STAGE_FAIL;
+        if (imu_calib_live.last_status == (uint8_t)CAL_BUSY || imu_calib_live.last_status == (uint8_t)CAL_OK)
+        {
+            imu_calib_live.last_status = (uint8_t)CAL_INVALID;
+        }
+        imu_calib_live.ready = 0U;
+        imu_calib_live.failed = 1U;
+    }
+#endif
 
     /* 外设操作全部结束后再交接结果；仅任务参与，入口保证内核运行且未锁调度。 */
     (void)osKernelLock();
@@ -68,9 +195,13 @@ bool Calib_TaskStart(void)
 #if CAL_ON_STARTUP != 0U
     calibration_ready = false;
     calibration_failed = false;
+    calib_live_reset();
     if (osThreadNew(Calib_Task, NULL, &calib_attributes) == NULL)
     {
         calibration_failed = true;
+        imu_calib_live.stage = (uint8_t)IMU_CALIB_STAGE_FAIL;
+        imu_calib_live.last_status = (uint8_t)CAL_INVALID;
+        imu_calib_live.failed = 1U;
         return false;
     }
     return true;
@@ -108,6 +239,10 @@ static bool run_gyro_cal(void)
     bmi088_sample_t accel_sample = {{0.0f, 0.0f, 0.0f}, false};
     uint32_t last_heater_tick;
     uint32_t last_gyro_drdy_tick;
+#if CAL_ON_STARTUP != 0U
+    uint32_t last_live_tick = 0U;
+    bool has_live_tick = false;
+#endif
     bool heater_update_due = true;
     bool have_temp = false;
     bool temp_fresh = false;
@@ -120,14 +255,27 @@ static bool run_gyro_cal(void)
     buzzer_play(BUZZER_TONE_START);
 
 #if CAL_ACCEL_SELFTEST_ENABLE != 0U
+#if CAL_ON_STARTUP != 0U
+    imu_calib_live.stage = (uint8_t)IMU_CALIB_STAGE_SELFTEST;
+    imu_calib_live.progress_pct = 5U;
+    imu_calib_live.selftest_ok = 0U;
+#endif
     /* 赛前静止/温漂校准模式满足静态前提，先执行完整加速度计机械自检（含陀螺 BIST 与 rate_ok）；
      * 此时尚未绑定 DRDY 消费者，软复位期间的 EXTI 脉冲由 ISR 安全忽略。
      * 若自检失败，必须恢复常规初始化以保证 INS_Task 回退固定零偏后传感器仍可用。 */
     if (bmi088_init(true) != BMI088_OK)
     {
+#if CAL_ON_STARTUP != 0U
+        imu_calib_live.last_status = (uint8_t)CAL_INVALID;
+        imu_calib_live.stage = (uint8_t)IMU_CALIB_STAGE_FAIL;
+#endif
         (void)bmi088_init(false);
         return false;
     }
+#endif
+#if CAL_ON_STARTUP != 0U
+    imu_calib_live.selftest_ok = 1U;
+    calib_live_sync_session(osKernelGetTickCount(), false, CAL_BUSY);
 #endif
 
     last_heater_tick = osKernelGetTickCount();
@@ -166,6 +314,10 @@ static bool run_gyro_cal(void)
             heater_update_due = false;
             if (!heater_ok)
             {
+#if CAL_ON_STARTUP != 0U
+                calib_live_sync_session(now_tick, have_temp, CAL_TEMP);
+                imu_calib_live.stage = (uint8_t)IMU_CALIB_STAGE_FAIL;
+#endif
                 break;
             }
         }
@@ -197,8 +349,9 @@ static bool run_gyro_cal(void)
                 const cal_status_t status = cal_session_push(&calibration_session, now_tick,
                                                              gyro_sample.data, accel_sample.data,
                                                              accel_ready, temp_fresh ? sensor_temp_c : NAN);
+                const cal_session_state_t current_state = cal_session_state(&calibration_session);
                 if (previous_state == CAL_SESSION_WARMUP
-                    && cal_session_state(&calibration_session) == CAL_SESSION_SAMPLE)
+                    && current_state == CAL_SESSION_SAMPLE)
                 {
                     buzzer_play(BUZZER_TONE_STEP_DONE);
                 }
@@ -207,17 +360,42 @@ static bool run_gyro_cal(void)
                     const gyro_bias_t *result = cal_session_result(&calibration_session);
                     for (uint32_t axis = 0U; axis < CAL_AXES; ++axis) calibrated_bias[axis] = result->bias[axis];
                     calibrated_sigma = fmaxf(result->sigma, GYRO_SIGMA_MIN);
+#if CAL_ON_STARTUP != 0U
+                    calib_live_sync_session(now_tick, have_temp, CAL_OK);
+                    imu_calib_live.bias_x = calibrated_bias[0];
+                    imu_calib_live.bias_y = calibrated_bias[1];
+                    imu_calib_live.bias_z = calibrated_bias[2];
+                    imu_calib_live.sigma = calibrated_sigma;
+                    imu_calib_live.ref_temp_c = result->ref_temp_c;
+#endif
                     success = true;
                     break;
                 }
                 if (status >= CAL_GYR_MOTION)
                 {
+#if CAL_ON_STARTUP != 0U
+                    calib_live_sync_session(now_tick, have_temp, status);
+#endif
                     break;
                 }
+#if CAL_ON_STARTUP != 0U
+                if (current_state != previous_state
+                    || !has_live_tick
+                    || (uint32_t)(now_tick - last_live_tick) >= CALIB_LIVE_SYNC_PERIOD_MS)
+                {
+                    calib_live_sync_session(now_tick, have_temp, status);
+                    last_live_tick = now_tick;
+                    has_live_tick = true;
+                }
+#endif
             }
         }
         else if ((now_tick - last_gyro_drdy_tick) >= CALIB_GYRO_STALL_MS)
         {
+#if CAL_ON_STARTUP != 0U
+            calib_live_sync_session(now_tick, have_temp, CAL_GAP);
+            imu_calib_live.stage = (uint8_t)IMU_CALIB_STAGE_FAIL;
+#endif
             break;
         }
     }

@@ -266,6 +266,10 @@ int main(void)
     assert(gyro_bias[0] == 0.001f && gyro_bias[1] == -0.002f && gyro_bias[2] == 0.003f);
     assert(gyro_bias_sigma == GYRO_SIGMA_MIN && !stop_calls);
     assert((tones & (1U << BUZZER_TONE_SUCCESS)) != 0 && attributes->stack_size == 2048);
+    assert(imu_calib_live.stage == IMU_CALIB_STAGE_DONE && imu_calib_live.ready == 1U && imu_calib_live.failed == 0U);
+    assert(imu_calib_live.progress_pct == 100U && imu_calib_live.last_status == CAL_OK && imu_calib_live.selftest_ok == 1U);
+    assert(imu_calib_live.bias_x == 0.001f && imu_calib_live.bias_y == -0.002f && imu_calib_live.bias_z == 0.003f);
+    assert(imu_calib_live.sigma == GYRO_SIGMA_MIN);
 
     /* 首拍 EXTI 未置位加速度标志时，仅首拍通过 SPI ACC_STATUS 兜底一次。 */
     reset(); exti_accel_ready = false; assert(Calib_TaskStart());
@@ -282,11 +286,14 @@ int main(void)
         selftest_fail = failure == 5; gyro_stall = failure == 6;
         assert(startup_ready()); assert_fixed();
         assert(create_calls == 1 && !Calib_IsReady() && Calib_IsFailed());
+        assert(imu_calib_live.stage == IMU_CALIB_STAGE_FAIL && imu_calib_live.ready == 0U && imu_calib_live.failed == 1U);
         assert(exit_calls == (create_fail ? 0U : 1U));
         assert(heater_calls == (create_fail ? 1U : 2U));
         assert(bind_calls == unbind_calls && !drdy_bound);
-        if (selftest_fail) assert(selftest_init_calls == 1 && fallback_init_calls == 1 && bind_calls == 0);
-        if (gyro_stall) assert(bind_calls == 1 && unbind_calls == 1 && samples == 0);
+        if (selftest_fail) assert(selftest_init_calls == 1 && fallback_init_calls == 1 && bind_calls == 0 && imu_calib_live.selftest_ok == 0U);
+        if (gyro_stall) assert(bind_calls == 1 && unbind_calls == 1 && samples == 0 && imu_calib_live.last_status == CAL_GAP);
+        if (heat_update_fail) assert(imu_calib_live.last_status == CAL_TEMP);
+        if (sample_fail) assert(imu_calib_live.last_status == CAL_GYR_MOTION);
         assert(stop_calls == ((sample_fail || heat_update_fail || selftest_fail || gyro_stall) ? 1U : 0U));
         if (sample_fail || heat_update_fail || selftest_fail || gyro_stall)
             assert((tones & (1U << BUZZER_TONE_ERROR)) != 0);

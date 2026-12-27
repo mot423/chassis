@@ -56,27 +56,53 @@ THERMAL_WATCH_VARS = [
     "imu_thermal_id_live.progress_pct",
 ]
 
+CALIB_WATCH_VARS = [
+    "imu_calib_live.temp_c",
+    "imu_calib_live.gyr_std_max",
+    "imu_calib_live.acc_std_max",
+    "imu_calib_live.bias_z",
+    "imu_calib_live.progress_pct",
+]
+
 
 def read_thermal_live_status() -> dict[str, Any]:
-    res = ep.read_variables(["imu_thermal_id_live", "imu_thermal_id_ctrl"])
+    res = ep.read_variables(["imu_thermal_id_live", "imu_thermal_id_ctrl", "imu_calib_live"])
     values = res.get("values", {}) if isinstance(res, dict) else {}
     live = ep._extract_struct_fields(values.get("imu_thermal_id_live", {}))
     ctrl = ep._extract_struct_fields(values.get("imu_thermal_id_ctrl", {}))
-    if not live and not ctrl:
+    calib = ep._extract_struct_fields(values.get("imu_calib_live", {}))
+    if not live and not ctrl and not calib:
         verrs = res.get("variableErrors", []) if isinstance(res, dict) else []
         if verrs and isinstance(verrs[0], dict):
-            raise ep.EmberProbeError(str(verrs[0].get("message") or "无法读取温漂标定变量"), {"ok": False, "error": verrs[0]})
+            raise ep.EmberProbeError(
+                str(verrs[0].get("message") or "无法读取温漂或静止零偏标定变量（请确认已开启 IMU_THERMAL_ID_ENABLE 或 CAL_ON_STARTUP）"),
+                {"ok": False, "error": verrs[0]},
+            )
     return {
         "firmwareConsistency": ep._normalize_firmware_consistency(res.get("firmwareConsistency")),
         "warnings": res.get("warnings", []),
         "live": live,
         "ctrl": ctrl,
+        "calib": calib,
+        "hasThermal": bool(live or ctrl),
+        "hasCalib": bool(calib),
     }
 
 
 def add_thermal_watches_to_emberprobe(start_sampling: bool = True, interval_ms: int = 250) -> dict[str, Any]:
+    watch_vars: list[str] = []
+    try:
+        st = read_thermal_live_status()
+        if st.get("hasThermal"):
+            watch_vars.extend(THERMAL_WATCH_VARS)
+        if st.get("hasCalib"):
+            watch_vars.extend(CALIB_WATCH_VARS)
+    except Exception:
+        pass
+    if not watch_vars:
+        watch_vars = list(THERMAL_WATCH_VARS)
     return ep.add_watches_and_start_sampling(
-        THERMAL_WATCH_VARS,
+        watch_vars,
         start_sampling=start_sampling,
         interval_ms=interval_ms,
         destination="both",
@@ -88,9 +114,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>EmberProbe · IMU Thermal ID</title>
+<title>EmberProbe · IMU Calib &amp; Thermal ID</title>
 <style>
 __EMBERPROBE_BASE_CSS__
+.bias-steps{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;margin-bottom:6px}
+.bias-step{padding:3px 6px;border-radius:3px;border:1px solid var(--border);background:var(--bg-0);font-size:10px;color:var(--dim);display:flex;align-items:center;justify-content:space-between;gap:4px}
+.bias-step.active{border-color:var(--ember);color:var(--ember-hi);background:rgba(224,122,47,.12);font-weight:600}
+.bias-step.done{border-color:rgba(78,201,176,.45);color:var(--ok);background:rgba(78,201,176,.09)}
+.bias-step.fail{border-color:rgba(244,135,113,.55);color:var(--err);background:rgba(244,135,113,.12)}
+.bias-grid{display:grid;grid-template-columns:minmax(220px,1.05fr) minmax(240px,1fr);gap:8px;align-items:stretch}
+@media (max-width:860px){.bias-grid{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -102,7 +135,7 @@ __EMBERPROBE_BASE_CSS__
         <path d="M1.5 9.5H4.2L5.8 4.2L8.2 12L10.3 6.8L11.8 9.5H14.5" stroke="#e07a2f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
     </span>
-    <span>EmberProbe · Thermal ID</span>
+    <span>EmberProbe · IMU Calib &amp; Thermal ID</span>
     <span id="modeBadge" class="tag b-ember"><span class="led led-ember"></span>LIVE</span>
     <span id="elfBadge" class="tag" style="cursor:pointer" title="点击立即刷新/重连板端" onclick="manualReconnect()"><span class="led led-idle"></span>未连接</span>
   </div>
@@ -155,14 +188,16 @@ __EMBERPROBE_BASE_CSS__
   <main class="chart-stage">
     <div class="scope-bar">
       <div class="row" style="gap:5px;flex-wrap:nowrap">
-        <div class="seg-group" title="快捷布局预设（快捷键 1-4）">
+        <div class="seg-group" title="快捷布局预设（快捷键 1-5）">
           <button class="seg-btn active" data-preset="all" onclick="applyPreset('all')">总览</button>
+          <button class="seg-btn" data-preset="bias" onclick="applyPreset('bias')">零偏</button>
           <button class="seg-btn" data-preset="wave" onclick="applyPreset('wave')">时序</button>
           <button class="seg-btn" data-preset="scatter" onclick="applyPreset('scatter')">回滞</button>
           <button class="seg-btn" data-preset="ci" onclick="applyPreset('ci')">门控</button>
         </div>
 
         <div class="seg-group" title="自由勾选窗口组合（支持拖拽标题栏排序、拖拽底边调高）">
+          <button class="win-chip on" data-win="bias" onclick="toggleWindow('bias')"><span class="wdot"></span>零偏</button>
           <button class="win-chip on" data-win="wave" onclick="toggleWindow('wave')"><span class="wdot"></span>时序</button>
           <button class="win-chip on" data-win="temp" onclick="toggleTempSub()"><span class="wdot"></span>温度</button>
           <button class="win-chip on" data-win="scatter" onclick="toggleWindow('scatter')"><span class="wdot"></span>回滞</button>
@@ -192,6 +227,52 @@ __EMBERPROBE_BASE_CSS__
       <div class="progress-wrap hidden" id="pullProgWrap" style="margin:0"><div class="progress-bar" id="pullProgBar"></div></div>
 
       <div class="charts-grid cols-auto" id="chartsGrid">
+        <!-- 窗口 0：恒温点静止零偏校准（CAL_ON_STARTUP） -->
+        <section class="plot-panel span-2" id="panelBias" data-win="bias">
+          <div class="plot-hd" draggable="true">
+            <span class="plot-title"><span class="plot-grip">⋮⋮</span>静止零偏校准 · CAL_ON_STARTUP</span>
+            <div class="plot-actions">
+              <span id="biasStageBadge" class="tag">未启用</span>
+              <span id="biasStatusBadge" class="tag">--</span>
+              <button class="btn-ghost btn-mini" onclick="copyBiasMacros()" title="复制 GYR_BIAS_X/Y/Z C 宏">复制宏</button>
+              <button class="icon-btn" data-act="span" onclick="togglePanelSpan('bias')" title="切换跨列 / 半宽">⇄</button>
+              <button class="icon-btn" data-act="solo" onclick="togglePanelSolo('bias')" title="独显 / 还原">⤢</button>
+              <button class="icon-btn" onclick="toggleWindow('bias')" title="隐藏窗口">×</button>
+            </div>
+          </div>
+          <div class="plot-bd">
+            <div class="bias-steps" id="biasSteps">
+              <div class="bias-step" id="bsSelf"><span>1. 静态自检</span><span id="bsSelfVal">--</span></div>
+              <div class="bias-step" id="bsWarm"><span>2. 恒温预热 (1声)</span><span id="bsWarmVal">--</span></div>
+              <div class="bias-step" id="bsSamp"><span>3. 10s 采样 (2声)</span><span id="bsSampVal">--</span></div>
+              <div class="bias-step" id="bsDone"><span>4. 交接正式 (3声)</span><span id="bsDoneVal">--</span></div>
+            </div>
+            <div class="gauge-box" style="margin-bottom:6px">
+              <div class="gauge-hd"><span id="biasGaugeLabel">静止零偏进度（开启 CAL_ON_STARTUP 后自动监测）</span><span id="biasGaugePct">0%</span></div>
+              <div class="progress-wrap"><div class="progress-bar" id="biasProgress"></div></div>
+            </div>
+            <div class="bias-grid">
+              <div style="display:flex;flex-direction:column;gap:4px">
+                <div class="canvas-well"><canvas id="cvBias"></canvas></div>
+                <div class="sub-bar">
+                  <span id="biasLiveMeta">T -- °C · σ_g -- · σ_a --</span>
+                  <span id="biasHistCnt">实时轨迹 0 点</span>
+                </div>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:5px;justify-content:space-between">
+                <div class="param-grid">
+                  <div class="param-cell"><span class="pl">BIAS_X</span><span class="pv" id="biasOutX">--</span><span class="pu">rad/s</span></div>
+                  <div class="param-cell"><span class="pl">BIAS_Y</span><span class="pv" id="biasOutY">--</span><span class="pu">rad/s</span></div>
+                  <div class="param-cell"><span class="pl">BIAS_Z</span><span class="pv" id="biasOutZ">--</span><span class="pu">rad/s</span></div>
+                </div>
+                <pre class="code" id="biasMacroBox" style="margin:0;min-height:66px"><span class="tok-cmt">// 开启 user/calib/calib_config.h 中 CAL_ON_STARTUP=1U 并轮询查看</span></pre>
+                <div class="toast" id="biasToast" style="margin:0"></div>
+              </div>
+            </div>
+          </div>
+          <div class="h-resize" data-resize="bias" title="上下拖拽调整零偏轨迹高度"></div>
+        </section>
+
         <!-- 窗口 1：扫温与三轴陀螺时序示波 -->
         <section class="plot-panel span-2" id="panelWave" data-win="wave">
           <div class="plot-hd" draggable="true">
@@ -423,7 +504,7 @@ __EMBERPROBE_BASE_CSS__
     <span id="sbLeft" class="sb-text">就绪</span>
   </span>
   <span class="sb-right">
-    <span style="color:var(--dim)">1-4 预设 · B 侧栏 · 滚轮缩放 · 点击冻结</span>
+    <span style="color:var(--dim)">1-5 预设 · B 侧栏 · 滚轮缩放 · 点击冻结</span>
     <span id="sbRight" class="sb-text">rev 0 · 0 包</span>
   </span>
 </footer>
@@ -452,7 +533,7 @@ __EMBERPROBE_BASE_CSS__
 <script>
 const EMBEDDED_REPORT = __EMBEDDED_JSON__;
 const IS_STATIC = EMBEDDED_REPORT !== null;
-const LAYOUT_KEY = "emberprobe_thermal_id_layout_v1";
+const LAYOUT_KEY = "emberprobe_thermal_id_layout_v2";
 
 const CH_COLORS = {
   gx: "#d7ba7d",
@@ -469,11 +550,11 @@ const RUN_COLORS = ["#4ec9b0", "#e07a2f", "#569cd6", "#d7ba7d", "#c586c0", "#9cd
 const DEFAULT_LAYOUT = () => ({
   preset: "all",
   gridCols: "auto",
-  visible: { wave: true, scatter: true, grad: true, ci: true },
+  visible: { bias: true, wave: true, scatter: true, grad: true, ci: true },
   showTemp: true,
-  spans: { wave: true, scatter: false, grad: false, ci: true },
-  order: ["wave", "scatter", "grad", "ci"],
-  heights: { wave: 210, temp: 96, scatter: 195, grad: 195, ci: 185 },
+  spans: { bias: true, wave: true, scatter: false, grad: false, ci: true },
+  order: ["bias", "wave", "scatter", "grad", "ci"],
+  heights: { bias: 130, wave: 210, temp: 96, scatter: 195, grad: 195, ci: 185 },
   solo: null,
   inspectorOpen: true,
   inspectorWidth: 316,
@@ -492,13 +573,14 @@ function loadLayout() {
       spans: { ...base.spans, ...(saved.spans || {}) },
       heights: { ...base.heights, ...(saved.heights || {}) },
       folded: { ...base.folded, ...(saved.folded || {}) },
-      order: Array.isArray(saved.order) && saved.order.length === 4 ? saved.order : base.order
+      order: Array.isArray(saved.order) && saved.order.length === 5 ? saved.order : base.order
     };
   } catch (_) { return base; }
 }
 
 const state = {
   live: null,
+  calibHistory: [],
   runs: [],
   enabled: {},
   fit: null,
@@ -556,7 +638,7 @@ function applyLayoutToDOM(redraw = true) {
   document.querySelectorAll("[data-cols]").forEach(b => b.classList.toggle("active", b.dataset.cols === L.gridCols));
   document.querySelectorAll("[data-preset]").forEach(b => b.classList.toggle("active", !L.solo && b.dataset.preset === L.preset));
 
-  const ids = { wave: "panelWave", scatter: "panelScatter", grad: "panelGrad", ci: "panelCi" };
+  const ids = { bias: "panelBias", wave: "panelWave", scatter: "panelScatter", grad: "panelGrad", ci: "panelCi" };
   let visCnt = 0;
   L.order.forEach(k => {
     const el = document.getElementById(ids[k]);
@@ -591,10 +673,11 @@ function applyLayoutToDOM(redraw = true) {
 function applyPreset(preset) {
   const L = state.layout;
   L.solo = null; L.preset = preset;
-  if (preset === "all") { L.visible = { wave: true, scatter: true, grad: true, ci: true }; L.spans = { wave: true, scatter: false, grad: false, ci: true }; }
-  else if (preset === "wave") { L.visible = { wave: true, scatter: false, grad: false, ci: false }; L.spans.wave = true; }
-  else if (preset === "scatter") { L.visible = { wave: false, scatter: true, grad: true, ci: false }; L.spans.scatter = false; L.spans.grad = false; }
-  else if (preset === "ci") { L.visible = { wave: false, scatter: false, grad: false, ci: true }; L.spans.ci = true; }
+  if (preset === "all") { L.visible = { bias: true, wave: true, scatter: true, grad: true, ci: true }; L.spans = { bias: true, wave: true, scatter: false, grad: false, ci: true }; }
+  else if (preset === "bias") { L.visible = { bias: true, wave: false, scatter: false, grad: false, ci: false }; L.spans.bias = true; }
+  else if (preset === "wave") { L.visible = { bias: false, wave: true, scatter: false, grad: false, ci: false }; L.spans.wave = true; }
+  else if (preset === "scatter") { L.visible = { bias: false, wave: false, scatter: true, grad: true, ci: false }; L.spans.scatter = false; L.spans.grad = false; }
+  else if (preset === "ci") { L.visible = { bias: false, wave: false, scatter: false, grad: false, ci: true }; L.spans.ci = true; }
   applyLayoutToDOM();
 }
 function toggleWindow(win) {
@@ -614,7 +697,7 @@ function togglePanelSolo(win) { state.layout.solo = state.layout.solo === win ? 
 function soloOrFocus(win) {
   if (!state.layout.visible[win] && !state.layout.solo) { state.layout.visible[win] = true; state.layout.preset = "custom"; applyLayoutToDOM(); }
   else if (state.layout.solo && state.layout.solo !== win) { state.layout.solo = win; applyLayoutToDOM(); }
-  const map = { wave: "panelWave", scatter: "panelScatter", grad: "panelGrad", ci: "panelCi" };
+  const map = { bias: "panelBias", wave: "panelWave", scatter: "panelScatter", grad: "panelGrad", ci: "panelCi" };
   document.getElementById(map[win])?.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 function setGridCols(cols) { state.layout.solo = null; state.layout.gridCols = cols; applyLayoutToDOM(); }
@@ -822,8 +905,10 @@ function manualReconnect() {
   pollLive({ manual: true, resetSession: true });
 }
 function updatePipeline() {
-  const L = state.live?.live, C = state.live?.ctrl;
-  if (L) {
+  const L = state.live?.live, C = state.live?.ctrl, B = state.live?.calib;
+  const hasThermal = Boolean(state.live?.hasThermal && L && Object.keys(L).length);
+  const hasCalib = Boolean(state.live?.hasCalib && B && Object.keys(B).length);
+  if (hasThermal) {
     const f = Number(L.flags || 0);
     const stdOk = Number(L.gyr_std_max || 0) <= 0.0175 && (f & 16) === 0;
     const tempOk = (f & 1) !== 0 && (f & 4) === 0;
@@ -832,6 +917,15 @@ function updatePipeline() {
     const stNames = ["IDLE", "REC", "DONE"];
     const st = Number(L.state ?? C?.state ?? 0);
     setStage("st3", st === 1 ? "ember led-pulse" : (st === 2 ? "ok" : "idle"), `${stNames[st] || st} ${L.progress_pct || 0}%`);
+    const cons = state.live.firmwareConsistency || "unknown";
+    setStage("st4", cons === "mismatch" ? "err" : "ok", cons === "mismatch" ? "ELF 失配!" : cons);
+  } else if (hasCalib) {
+    const st = Number(B.stage || 0);
+    const stNames = ["IDLE", "自检", "预热", "采样", "完成", "失败"];
+    const stdOk = Number(B.gyr_std_max || 0) <= 0.0175 && Number(B.acc_std_max || 0) <= 0.15;
+    setStage("st1", st === 5 ? "err" : (stdOk ? "ok" : "warn"), `σ=${Number(B.gyr_std_max || 0).toFixed(4)}`);
+    setStage("st2", st === 5 ? "err" : "ok", `${Number(B.temp_c || 0).toFixed(1)}→${Number(B.target_temp_c || 40).toFixed(0)}°C`);
+    setStage("st3", (st === 1 || st === 2 || st === 3) ? "ember led-pulse" : (st === 4 ? "ok" : (st === 5 ? "err" : "idle")), `零偏 ${stNames[st] || st} ${B.progress_pct || 0}%`);
     const cons = state.live.firmwareConsistency || "unknown";
     setStage("st4", cons === "mismatch" ? "err" : "ok", cons === "mismatch" ? "ELF 失配!" : cons);
   } else if (IS_STATIC) {
@@ -845,32 +939,144 @@ function updatePipeline() {
   }
 }
 
+const CALIB_STAGE_NAMES = ["IDLE", "自检中", "恒温预热", "静止采样", "已完成(正式工况)", "失败(已回退)"];
+const CALIB_STATUS_NAMES = {
+  0: "CAL_OK 通过",
+  1: "CAL_BUSY 进行中",
+  2: "CAL_GYR_MOTION 陀螺晃动",
+  3: "CAL_GYR_NOISE 振动超限",
+  4: "CAL_ACC_MOTION 加速度冲击",
+  5: "CAL_TEMP 温度超时/漂移",
+  6: "CAL_GAP DRDY中断超时",
+  7: "CAL_INVALID 自检/初始化失败"
+};
+
+function buildBiasMacrosText(B) {
+  const bx = Number(B.bias_x || 0), by = Number(B.bias_y || 0), bz = Number(B.bias_z || 0);
+  const rt = Number(B.ref_temp_c || B.temp_c || 0);
+  const gs = Number(B.gyr_std_max || 0), as = Number(B.acc_std_max || 0);
+  return [
+    `/* 恒温点 ${rt.toFixed(2)}°C 静止零偏校准 (gyr_std=${gs.toFixed(4)} rad/s, acc_std=${as.toFixed(3)} m/s²) */`,
+    `#define GYR_BIAS_X     ${bx.toFixed(6)}f`,
+    `#define GYR_BIAS_Y     ${by.toFixed(6)}f`,
+    `#define GYR_BIAS_Z     ${bz.toFixed(6)}f`
+  ].join("\n");
+}
+
+function copyBiasMacros() {
+  const B = state.live?.calib;
+  if (!B || !Object.keys(B).length) { setToast("biasToast", "当前固件未启用 CAL_ON_STARTUP 或暂无数据", "warn"); return; }
+  const txt = buildBiasMacrosText(B);
+  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(txt).then(() => setToast("biasToast", "已复制 GYR_BIAS_X/Y/Z 宏", "ok"));
+}
+
+function renderCalibLive() {
+  const B = state.live?.calib;
+  const hasCalib = Boolean(state.live?.hasCalib && B && Object.keys(B).length);
+  const stageBadge = document.getElementById("biasStageBadge");
+  const statusBadge = document.getElementById("biasStatusBadge");
+  if (!hasCalib) {
+    stageBadge.className = "tag"; stageBadge.textContent = "未启用";
+    statusBadge.className = "tag"; statusBadge.textContent = "CAL_ON_STARTUP=0";
+    document.getElementById("biasGaugeLabel").textContent = "当前固件未开启 CAL_ON_STARTUP（仅温漂模式）";
+    document.getElementById("biasGaugePct").textContent = "--";
+    document.getElementById("biasProgress").style.width = "0%";
+    drawBias();
+    return;
+  }
+
+  const st = Number(B.stage || 0);
+  const lastSt = Number(B.last_status ?? 1);
+  const pct = Math.max(0, Math.min(100, Number(B.progress_pct || 0)));
+  const tempC = Number(B.temp_c || 0), targetC = Number(B.target_temp_c || 40);
+  const stableN = Number(B.stable_n || 0), stableT = Number(B.stable_target || 10);
+  const sampN = Number(B.sample_count || 0), sampT = Number(B.sample_target || 10000);
+  const gStd = Number(B.gyr_std_max || 0), aStd = Number(B.acc_std_max || 0);
+  const bx = Number(B.bias_x || 0), by = Number(B.bias_y || 0), bz = Number(B.bias_z || 0);
+
+  stageBadge.className = "tag " + (st === 4 ? "b-ok" : (st === 5 ? "b-err" : (st >= 1 ? "b-ember" : "")));
+  stageBadge.textContent = CALIB_STAGE_NAMES[st] || `STAGE ${st}`;
+  statusBadge.className = "tag " + (lastSt === 0 ? "b-ok" : (lastSt >= 2 ? "b-err" : "b-info"));
+  statusBadge.textContent = CALIB_STATUS_NAMES[lastSt] || `status=${lastSt}`;
+
+  const setStep = (id, cls, val) => {
+    const el = document.getElementById(id);
+    el.className = "bias-step" + (cls ? " " + cls : "");
+    document.getElementById(id + "Val").textContent = val;
+  };
+  setStep("bsSelf", st === 1 ? "active" : (Number(B.selftest_ok) ? "done" : (st === 5 ? "fail" : "")), Number(B.selftest_ok) ? "OK" : (st === 1 ? "运行" : "--"));
+  setStep("bsWarm", st === 2 ? "active" : (st >= 3 && st !== 5 ? "done" : (st === 5 && sampN === 0 ? "fail" : "")), `${stableN}/${stableT}`);
+  setStep("bsSamp", st === 3 ? "active" : (st === 4 ? "done" : (st === 5 && sampN > 0 ? "fail" : "")), `${sampN}/${sampT}`);
+  setStep("bsDone", st === 4 ? "done" : (st === 5 ? "fail" : ""), st === 4 ? "正式运行" : (st === 5 ? "回退固定" : "待交接"));
+
+  const bar = document.getElementById("biasProgress");
+  bar.style.width = `${pct}%`;
+  bar.classList.toggle("ok", st === 4);
+  document.getElementById("biasGaugeLabel").textContent = st === 4
+    ? `校准完成 @ ${Number(B.ref_temp_c || tempC).toFixed(2)}°C（已交接 INS_Task）`
+    : (st === 5 ? `校准失败：${CALIB_STATUS_NAMES[lastSt] || lastSt}` : `T=${tempC.toFixed(2)}/${targetC.toFixed(1)}°C · 稳定 ${stableN}/${stableT} · 采样 ${sampN}/${sampT}`);
+  document.getElementById("biasGaugePct").textContent = `${pct}%`;
+
+  document.getElementById("biasOutX").textContent = bx.toFixed(5);
+  document.getElementById("biasOutY").textContent = by.toFixed(5);
+  document.getElementById("biasOutZ").textContent = bz.toFixed(5);
+  document.getElementById("biasLiveMeta").textContent = `T ${tempC.toFixed(2)}°C · σ_g ${gStd.toFixed(4)} (≤0.0175) · σ_a ${aStd.toFixed(3)} (≤0.15)`;
+  document.getElementById("biasMacroBox").textContent = buildBiasMacrosText(B);
+
+  const tick = Number(B.tick_ms || 0);
+  const lastPt = state.calibHistory[state.calibHistory.length - 1];
+  if (!lastPt || tick !== lastPt.tick || st !== lastPt.stage || sampN !== lastPt.sampN) {
+    if (lastPt && tick > 0 && tick < lastPt.tick) state.calibHistory = [];
+    state.calibHistory.push({ tick, t: state.calibHistory.length, temp: tempC, bx, by, bz, stage: st, sampN });
+    if (state.calibHistory.length > 240) state.calibHistory.shift();
+  }
+  document.getElementById("biasHistCnt").textContent = `实时轨迹 ${state.calibHistory.length} 点`;
+  drawBias();
+}
+
 function renderLive() {
   const L = state.live?.live, C = state.live?.ctrl;
-  if (!L) return;
-  const cons = state.live.firmwareConsistency || "unknown";
+  const hasThermal = Boolean(state.live?.hasThermal && L && Object.keys(L).length);
+  const cons = state.live?.firmwareConsistency || "unknown";
   const badge = document.getElementById("elfBadge");
   badge.className = "tag " + (cons === "mismatch" ? "b-err" : "b-ok");
   badge.innerHTML = `<span class="led ${cons === "mismatch" ? "led-err" : "led-ok"}"></span>${cons === "mismatch" ? "ELF 失配" : escapeHtml(cons)}`;
-  document.getElementById("kpiTemp").innerHTML = `${Number(L.temp_c || 0).toFixed(2)}<span class="wunit">°C</span>`;
-  document.getElementById("kpiGz").innerHTML = `${Number(L.gyr_mean_z || 0).toFixed(5)}<span class="wunit">rad/s</span>`;
-  const std = Number(L.gyr_std_max || 0);
-  const stdEl = document.getElementById("kpiStd");
-  stdEl.innerHTML = `${std.toFixed(4)}<span class="wunit">rad/s</span>`;
-  stdEl.style.color = std <= 0.0175 ? "var(--ok)" : "var(--warn)";
-  document.getElementById("kpiHeater").textContent = Number(L.heater_out || 0).toFixed(0);
-  document.getElementById("kpiTarget").innerHTML = `${Number(L.target_temp_c || 0).toFixed(1)}<span class="wunit">°C</span>`;
-  const stNames = ["IDLE", "RECORDING", "DONE"];
-  const st = Number(L.state ?? C?.state ?? 0), cnt = Number(C?.count ?? 0), pct = Number(L.progress_pct || 0);
-  document.getElementById("kpiState").innerHTML = `<span style="color:${st === 1 ? "var(--ember-hi)" : (st === 2 ? "var(--ok)" : "var(--muted)")};font-weight:600">${stNames[st] || st}</span>`;
-  const bar = document.getElementById("recProgress");
-  bar.style.width = `${pct}%`; bar.classList.toggle("ok", st === 2 && cnt > 0);
-  document.getElementById("gaugeLabel").textContent = `CCMRAM · #${C?.run_id ?? 0}`;
-  document.getElementById("gaugePct").textContent = `${pct}% (${cnt}/1400)`;
-  document.getElementById("btnPull")?.classList.toggle("btn-pulse", st === 2 && cnt > 0);
-  document.getElementById("btnCmdStop")?.classList.toggle("btn-danger", st === 1);
-  document.getElementById("liveSub").textContent = `跳变沿 ${L.temp_edge_count || 0} · acc偏差 ${(Number(L.acc_dev_cmps2 || 0) / 100).toFixed(2)} m/s²`;
   document.getElementById("pollLed").className = "led led-ok" + (state.pollTimer ? " led-pulse" : "");
+
+  renderCalibLive();
+
+  if (hasThermal) {
+    document.getElementById("kpiTemp").innerHTML = `${Number(L.temp_c || 0).toFixed(2)}<span class="wunit">°C</span>`;
+    document.getElementById("kpiGz").innerHTML = `${Number(L.gyr_mean_z || 0).toFixed(5)}<span class="wunit">rad/s</span>`;
+    const std = Number(L.gyr_std_max || 0);
+    const stdEl = document.getElementById("kpiStd");
+    stdEl.innerHTML = `${std.toFixed(4)}<span class="wunit">rad/s</span>`;
+    stdEl.style.color = std <= 0.0175 ? "var(--ok)" : "var(--warn)";
+    document.getElementById("kpiHeater").textContent = Number(L.heater_out || 0).toFixed(0);
+    document.getElementById("kpiTarget").innerHTML = `${Number(L.target_temp_c || 0).toFixed(1)}<span class="wunit">°C</span>`;
+    const stNames = ["IDLE", "RECORDING", "DONE"];
+    const st = Number(L.state ?? C?.state ?? 0), cnt = Number(C?.count ?? 0), pct = Number(L.progress_pct || 0);
+    document.getElementById("kpiState").innerHTML = `<span style="color:${st === 1 ? "var(--ember-hi)" : (st === 2 ? "var(--ok)" : "var(--muted)")};font-weight:600">${stNames[st] || st}</span>`;
+    const bar = document.getElementById("recProgress");
+    bar.style.width = `${pct}%`; bar.classList.toggle("ok", st === 2 && cnt > 0);
+    document.getElementById("gaugeLabel").textContent = `CCMRAM · #${C?.run_id ?? 0}`;
+    document.getElementById("gaugePct").textContent = `${pct}% (${cnt}/1400)`;
+    document.getElementById("btnPull")?.classList.toggle("btn-pulse", st === 2 && cnt > 0);
+    document.getElementById("btnCmdStop")?.classList.toggle("btn-danger", st === 1);
+    document.getElementById("liveSub").textContent = `跳变沿 ${L.temp_edge_count || 0} · acc偏差 ${(Number(L.acc_dev_cmps2 || 0) / 100).toFixed(2)} m/s²`;
+  } else if (state.live?.hasCalib) {
+    const B = state.live.calib;
+    document.getElementById("kpiTemp").innerHTML = `${Number(B.temp_c || 0).toFixed(2)}<span class="wunit">°C</span>`;
+    document.getElementById("kpiGz").innerHTML = `${Number(B.bias_z || 0).toFixed(5)}<span class="wunit">rad/s</span>`;
+    const std = Number(B.gyr_std_max || 0);
+    const stdEl = document.getElementById("kpiStd");
+    stdEl.innerHTML = `${std.toFixed(4)}<span class="wunit">rad/s</span>`;
+    stdEl.style.color = std <= 0.0175 ? "var(--ok)" : "var(--warn)";
+    document.getElementById("kpiHeater").textContent = "--";
+    document.getElementById("kpiTarget").innerHTML = `${Number(B.target_temp_c || 40).toFixed(1)}<span class="wunit">°C</span>`;
+    document.getElementById("kpiState").innerHTML = `<span style="color:var(--ok);font-weight:600">CAL_ON_STARTUP</span>`;
+    document.getElementById("liveSub").textContent = "仅静止零偏模式（IMU_THERMAL_ID_ENABLE=0）";
+  }
   updatePipeline();
 }
 
@@ -1421,7 +1627,43 @@ function drawCi() {
   });
 }
 
-function drawAll() { drawSeries(); drawScatter(); drawGrad(); drawCi(); }
+function drawBias() {
+  const panel = document.getElementById("panelBias");
+  if (!panel || panel.classList.contains("hidden")) return;
+  const C = prepCanvas("cvBias", state.layout.heights.bias || 130);
+  const H = state.calibHistory;
+  if (!H.length) {
+    drawEmptyState(C.ctx, C.w, C.h, "STATIC BIAS", state.live?.hasCalib ? "等待采样轨迹..." : "开启 CAL_ON_STARTUP 并勾选轮询查看实时收敛");
+    return;
+  }
+  const xMax = Math.max(1, H.length - 1);
+  const temps = H.map(p => p.temp);
+  const tLo = Math.min(...temps) - 1, tHi = Math.max(...temps) + 1;
+  const pad = { l: 48, r: 12, t: 14, b: 18 };
+  const g = drawGrid(C.ctx, pad, C.w, C.h, 0, xMax, tLo, tHi, "", "°C", 3, 4, 1);
+
+  const B = state.live?.calib;
+  if (B && Number.isFinite(Number(B.target_temp_c))) {
+    const ty = g.sy(Number(B.target_temp_c));
+    if (ty >= pad.t && ty <= pad.t + g.ph) {
+      C.ctx.strokeStyle = "rgba(78, 201, 176, 0.45)";
+      C.ctx.setLineDash([4, 3]);
+      C.ctx.beginPath(); C.ctx.moveTo(pad.l, ty); C.ctx.lineTo(pad.l + g.pw, ty); C.ctx.stroke();
+      C.ctx.setLineDash([]);
+    }
+  }
+  // 采样阶段高亮背景
+  C.ctx.fillStyle = "rgba(78, 201, 176, 0.10)";
+  for (let i = 0; i < H.length - 1; i++) {
+    if (H[i].stage === 3) C.ctx.fillRect(g.sx(i), pad.t, Math.max(2, g.sx(i + 1) - g.sx(i)), g.ph);
+  }
+  // 温度轨迹
+  C.ctx.strokeStyle = CH_COLORS.temp; C.ctx.lineWidth = 1.75; C.ctx.beginPath();
+  H.forEach((p, i) => { const x = g.sx(i), y = g.sy(p.temp); if (i === 0) C.ctx.moveTo(x, y); else C.ctx.lineTo(x, y); });
+  C.ctx.stroke();
+}
+
+function drawAll() { drawBias(); drawSeries(); drawScatter(); drawGrad(); drawCi(); }
 
 function findNearestIdx(tGuess) {
   const ts = state.fit?.series?.t_s;
@@ -1522,6 +1764,7 @@ window.addEventListener("keydown", (ev) => {
   else if (ev.key === "2") applyPreset("wave");
   else if (ev.key === "3") applyPreset("scatter");
   else if (ev.key === "4") applyPreset("ci");
+  else if (ev.key === "5") applyPreset("bias");
   else if (ev.key === "b" || ev.key === "B") toggleInspector();
   else if (ev.key === "f" || ev.key === "F") toggleFitY();
   else if (ev.key === "r" || ev.key === "R") resetZoom();

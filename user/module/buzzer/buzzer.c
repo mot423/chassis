@@ -18,6 +18,10 @@ static void buzzer_timer_callback(void *argument);
 
 bool buzzer_init(void)
 {
+    if (buzzer_timer != NULL)
+    {
+        return true;
+    }
     __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, 0U);
     if (HAL_TIM_Base_Start(&htim4) != HAL_OK){return false;}
 
@@ -39,24 +43,40 @@ bool buzzer_init(void)
 
 void buzzer_play(buzzer_tone_t tone)
 {
-    (void)osTimerStop(buzzer_timer);
-    buzzer_tone = tone;
-    buzzer_pulse_index = 0U;
-    if (tone == BUZZER_TONE_STEP_DONE)
+    if (buzzer_timer == NULL)
     {
-        buzzer_pulse_count = 2U;
+        return;
     }
-    else if (tone == BUZZER_TONE_SUCCESS)
+    (void)osTimerStop(buzzer_timer);
+    const int32_t previous_lock = osKernelLock();
+    if (previous_lock >= 0)
     {
-        buzzer_pulse_count = 3U;
+        buzzer_tone = tone;
+        buzzer_pulse_index = 0U;
+        if (tone == BUZZER_TONE_STEP_DONE)
+        {
+            buzzer_pulse_count = 2U;
+        }
+        else if (tone == BUZZER_TONE_SUCCESS)
+        {
+            buzzer_pulse_count = 3U;
+        }
+        else
+        {
+            buzzer_pulse_count = 1U;
+        }
+        buzzer_long_ticks = BUZZER_ERROR_TICKS;
+        buzzer_on = true;
+        __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, BUZZER_ON_DUTY);
+        if (previous_lock == 0)
+        {
+            (void)osKernelRestoreLock(previous_lock);
+        }
     }
     else
     {
-        buzzer_pulse_count = 1U;
+        return;
     }
-    buzzer_long_ticks = BUZZER_ERROR_TICKS;
-    buzzer_on = true;
-    __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, BUZZER_ON_DUTY);
     if (osTimerStart(buzzer_timer, BUZZER_PULSE_PERIOD_MS) != osOK)
     {
         __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, 0U);

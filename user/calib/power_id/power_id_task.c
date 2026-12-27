@@ -15,10 +15,15 @@
 
 #include "cmsis_os2.h"
 
+#include "buzzer.h"
 #include "chassis.h"
 #include "chassis_port.h"
 #include "chassis_power_id.h"
 #include "super_capacitor.h"
+
+/* 录制期链路掉线蜂鸣告警防抖参数（ms）：避免短鸣被立即覆盖或持续刷屏。 */
+#define POWER_ID_FAULT_BEEP_GRACE_MS    200U
+#define POWER_ID_FAULT_BEEP_COOLDOWN_MS 3000U
 
 static float power_id_period_s = 0.002f;
 static bool power_id_started;
@@ -56,6 +61,17 @@ void PowerId_Task(void *argument)
     }
 
     chassis_power_id_init(power_id_period_s);
+    const bool buzzer_ready = buzzer_init();
+    uint32_t prev_state = chassis_power_id_ctrl.state;
+    uint32_t prev_run_id = chassis_power_id_ctrl.run_id;
+    uint32_t rec_start_tick = 0U;
+    uint32_t last_fault_beep_tick = 0U;
+    bool has_fault_beep = false;
+    if (buzzer_ready && prev_state == (uint32_t)CHASSIS_POWER_ID_ARMED)
+    {
+        buzzer_play(BUZZER_TONE_STEP_DONE);
+    }
+
     uint32_t next_tick = osKernelGetTickCount();
     uint32_t last_send_seq = 0U;
     bool has_seq = false;
@@ -101,6 +117,50 @@ void PowerId_Task(void *argument)
             chassis_power_id_record(port_snap.send_tick, diag.mode, diag.behavior,
                                     diag.power_unlimited, diag.zero_cmd_path,
                                     &input, port_snap.wheel_output);
+
+            if (buzzer_ready)
+            {
+                const uint32_t cur_state = chassis_power_id_ctrl.state;
+                const uint32_t cur_run_id = chassis_power_id_ctrl.run_id;
+                if (cur_state == (uint32_t)CHASSIS_POWER_ID_RECORDING
+                    && (prev_state != (uint32_t)CHASSIS_POWER_ID_RECORDING || cur_run_id != prev_run_id))
+                {
+                    buzzer_play(BUZZER_TONE_START);
+                    rec_start_tick = port_snap.send_tick;
+                    has_fault_beep = false;
+                }
+                else if (cur_state == (uint32_t)CHASSIS_POWER_ID_ARMED
+                         && prev_state != (uint32_t)CHASSIS_POWER_ID_ARMED)
+                {
+                    buzzer_play(BUZZER_TONE_STEP_DONE);
+                }
+                else if (cur_state == (uint32_t)CHASSIS_POWER_ID_DONE
+                         && prev_state != (uint32_t)CHASSIS_POWER_ID_DONE)
+                {
+                    const bool has_valid = (chassis_power_id_log.header.count > 0U)
+                        && (chassis_power_id_log.header.dropped_cycles < chassis_power_id_log.header.total_cycles);
+                    buzzer_play(has_valid ? BUZZER_TONE_SUCCESS : BUZZER_TONE_ERROR);
+                }
+                else if (cur_state == (uint32_t)CHASSIS_POWER_ID_RECORDING)
+                {
+                    const uint8_t req_mask = CHASSIS_POWER_ID_FLAG_MOTORS_ONLINE
+                        | CHASSIS_POWER_ID_FLAG_CAP_ONLINE
+                        | CHASSIS_POWER_ID_FLAG_CAP_NO_ERROR;
+                    const bool link_fault = ((chassis_power_id_live.flags & req_mask) != req_mask);
+                    if (link_fault
+                        && (uint32_t)(port_snap.send_tick - rec_start_tick) >= POWER_ID_FAULT_BEEP_GRACE_MS
+                        && (!has_fault_beep
+                            || (uint32_t)(port_snap.send_tick - last_fault_beep_tick) >= POWER_ID_FAULT_BEEP_COOLDOWN_MS))
+                    {
+                        buzzer_play(BUZZER_TONE_ERROR);
+                        last_fault_beep_tick = port_snap.send_tick;
+                        has_fault_beep = true;
+                    }
+                }
+                prev_state = cur_state;
+                prev_run_id = cur_run_id;
+            }
+
             if (chassis_power_id_exit_requested())
             {
                 power_id_started = false;
