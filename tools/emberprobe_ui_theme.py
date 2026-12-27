@@ -289,7 +289,7 @@ header.toolbar {
 
 .plot-hd {
   display: flex; align-items: center; justify-content: space-between; gap: 6px;
-  height: 26px; padding: 0 7px;
+  min-height: 26px; padding: 2px 7px; flex-wrap: wrap;
   background: var(--surface); border-bottom: 1px solid var(--border);
   user-select: none; cursor: grab;
 }
@@ -300,7 +300,7 @@ header.toolbar {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .plot-grip { color: var(--dim); font-size: 11px; letter-spacing: -1px; margin-right: 1px; }
-.plot-actions { display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; }
+.plot-actions { display: inline-flex; align-items: center; gap: 3px; flex: 0 1 auto; flex-wrap: wrap; }
 
 .icon-btn {
   height: 19px; min-width: 20px; padding: 0 4px;
@@ -388,8 +388,8 @@ canvas.scope-dragging { cursor: grabbing; }
 .hud-v { color: var(--text-bright); font-variant-numeric: tabular-nums; }
 
 .sub-bar {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  font: 10.5px/1.2 var(--font-mono); color: var(--muted);
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px;
+  font: 10.5px/1.25 var(--font-mono); color: var(--muted);
 }
 
 /* 右侧 Watch & Control 抽屉 */
@@ -403,7 +403,7 @@ canvas.scope-dragging { cursor: grabbing; }
 .sec { border-bottom: 1px solid var(--border); }
 .sec-hd {
   display: flex; align-items: center; justify-content: space-between; gap: 6px;
-  height: 26px; padding: 0 8px;
+  min-height: 26px; padding: 2px 8px; flex-wrap: wrap;
   background: var(--surface); border-bottom: 1px solid var(--border-subtle);
   font-size: 10.5px; font-weight: 600; color: var(--text-bright);
   letter-spacing: 0.35px; cursor: pointer; user-select: none;
@@ -426,10 +426,44 @@ table.watch .wv { text-align: right; color: var(--text-bright); font-variant-num
 table.watch .wunit { color: var(--muted); font-size: 10px; margin-left: 2px; }
 
 .gauge-box { margin-top: 6px; }
-.gauge-hd { display: flex; justify-content: space-between; font: 10.5px/1.25 var(--font-mono); color: var(--muted); margin-bottom: 3px; }
+.gauge-hd { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 3px 8px; font: 10.5px/1.25 var(--font-mono); color: var(--muted); margin-bottom: 3px; }
 .progress-wrap { height: 4px; background: #232325; border: 1px solid var(--border-subtle); border-radius: 2px; overflow: hidden; }
 .progress-bar { height: 100%; width: 0%; background: var(--ember); transition: width 0.16s; }
 .progress-bar.ok { background: var(--ok); }
+
+/* 统一分段工作流步骤条与主进度条（温漂 / 零偏 / 功率工作台共享，自适应防重叠） */
+.step-strip {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 4px; margin-bottom: 5px;
+}
+.step-pill {
+  padding: 3px 6px; border-radius: 3px;
+  border: 1px solid var(--border); background: var(--bg-deep);
+  font-size: 10px; color: var(--dim);
+  display: flex; align-items: center; justify-content: space-between; gap: 4px;
+  min-width: 0; overflow: hidden;
+}
+.step-pill > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step-pill > span:last-child { flex: 0 0 auto; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.step-pill.active { border-color: var(--ember); color: var(--ember-hi); background: var(--ember-soft); font-weight: 600; }
+.step-pill.done { border-color: rgba(78, 201, 176, 0.45); color: var(--ok); background: var(--ok-soft); }
+.step-pill.fail { border-color: rgba(244, 135, 113, 0.55); color: var(--err); background: var(--err-soft); }
+
+.wf-prog-wrap {
+  position: relative; height: 7px; border-radius: 4px;
+  background: var(--bg-deep); border: 1px solid var(--border); overflow: hidden;
+}
+.wf-prog-bar {
+  height: 100%; width: 0%;
+  background: linear-gradient(90deg, var(--ember), var(--ember-hi));
+  transition: width 0.3s ease;
+}
+.wf-prog-bar.cooling { background: linear-gradient(90deg, var(--ember), var(--info)); }
+.wf-prog-bar.ok { background: linear-gradient(90deg, #2f9e85, var(--ok)); }
+.wf-prog-tick {
+  position: absolute; top: 0; bottom: 0; width: 1px;
+  background: rgba(255, 255, 255, 0.22); pointer-events: none;
+}
 
 .param-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin-bottom: 6px; }
 .param-cell {

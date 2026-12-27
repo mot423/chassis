@@ -57,6 +57,7 @@ FLAG_GYRO_SAT = 1 << 3
 FLAG_ACC_MOTION = 1 << 4
 FLAG_PASSIVE_COOL = 1 << 5
 FLAG_TEMP_IN_TOL = 1 << 6
+FLAG_COLD_BASELINE = 1 << 7
 
 STATE_NAMES = {0: "IDLE", 1: "RECORDING", 2: "DONE"}
 AXES = ("X", "Y", "Z")
@@ -123,6 +124,7 @@ class AxisFitResult:
     recommend_write: bool
     recommended_k_t: float
     note: str
+    k_t_full: float | None = None
 
 
 def unwrap_u32_ms(raw_ticks: np.ndarray) -> np.ndarray:
@@ -296,12 +298,17 @@ def identify_thermal_drift(
     runs: Sequence[ThermalIdRun],
     ref_temp_c: float | None = None,
     align_mode: str = "shift",
+    fit_temp_max_c: float | None = None,
 ) -> dict[str, Any]:
     t_all: list[np.ndarray] = []
     dt_all: list[np.ndarray] = []
     gyr_all: list[np.ndarray] = []
     cool_all: list[np.ndarray] = []
+    cold_all: list[np.ndarray] = []
+    t_sec_all: list[np.ndarray] = []
+    heater_all: list[np.ndarray] = []
     ref_c = ref_temp_c if ref_temp_c is not None else float(runs[0].header.ref_temp_target_c)
+    cursor_s = 0.0
 
     for run in runs:
         vm = static_valid_mask(run)
@@ -313,15 +320,77 @@ def identify_thermal_drift(
         dt_all.append(dtemp[vm])
         gyr_all.append(run.gyr_mean[vm])
         cool_all.append((run.flags[vm] & FLAG_PASSIVE_COOL) != 0)
+        cold_all.append((run.flags[vm] & FLAG_COLD_BASELINE) != 0)
+        t_local = run.t_center_s[vm] - float(run.t_center_s[vm][0])
+        t_sec_all.append(t_local + cursor_s)
+        h_max = max(1.0, float(run.header.heater_out_max))
+        heater_all.append(100.0 * run.heater_out_mean[vm] / h_max)
+        cursor_s += float(t_local[-1]) + 2.0
 
     if not t_all:
         raise ValueError("有效静止温漂样本不足（请检查静止判据、温度有效位与加热器故障标志）")
 
-    temp = np.concatenate(t_all)
-    dtemp_dt = np.concatenate(dt_all)
-    gyr = np.concatenate(gyr_all, axis=0)
-    passive_cool = np.concatenate(cool_all)
+    temp_full = np.concatenate(t_all)
+    dtemp_dt_full = np.concatenate(dt_all)
+    gyr_full = np.concatenate(gyr_all, axis=0)
+    passive_cool_full = np.concatenate(cool_all)
+    cold_flag_full = np.concatenate(cold_all)
+    t_sec = np.concatenate(t_sec_all)
+    heater_pct = np.concatenate(heater_all)
+    n_total = int(temp_full.size)
+    full_t_min = float(np.min(temp_full))
+    full_t_max = float(np.max(temp_full))
+    full_t_span = full_t_max - full_t_min
+
+    # 提取加热前冷机基线（优先使用固件 0% PWM 静置标志 FLAG_COLD_BASELINE，旧录包回退到起始零加热低温段）
+    if np.any(cold_flag_full):
+        cb_mask = cold_flag_full
+        cb_tagged = True
+    else:
+        zero_pwm = heater_pct <= 0.5
+        if np.any(zero_pwm & (temp_full <= full_t_min + 0.6)):
+            cb_mask = zero_pwm & (temp_full <= full_t_min + 0.6)
+        else:
+            cb_mask = np.zeros(n_total, dtype=bool)
+            cb_mask[: min(10, n_total)] = True
+        cb_tagged = False
+    cold_start_c = float(np.mean(temp_full[cb_mask]))
+    cold_bias = [float(np.mean(gyr_full[cb_mask, a])) for a in range(3)]
+    cold_warm_warn = (
+        f"起始冷温 {cold_start_c:.1f}°C 距恒温点 {ref_c:.1f}°C 不足 6°C，建议断电冷却至室温后再标定低温段"
+        if cold_start_c > (ref_c - 6.0)
+        else None
+    )
+    cold_baseline = {
+        "temp_c": round(cold_start_c, 2),
+        "bias": [round(v, 6) for v in cold_bias],
+        "n_windows": int(np.count_nonzero(cb_mask)),
+        "tagged": cb_tagged,
+        "delta_from_ref_c": round(cold_start_c - ref_c, 2),
+        "warm_warning": cold_warm_warn,
+    }
+
+    # 按指定温度上限截取工作温区拟合（默认全温区；Studio 默认选中低温工作区 <= 42°C，仍保留全温区对比）
+    active_fit_max_c: float | None = None
+    fit_band_fallback: str | None = None
+    if fit_temp_max_c is not None and math.isfinite(float(fit_temp_max_c)):
+        req_max = float(fit_temp_max_c)
+        cand = temp_full <= req_max
+        if int(np.count_nonzero(cand)) >= 10 and float(np.ptp(temp_full[cand])) >= 3.0:
+            fit_mask = cand
+            active_fit_max_c = req_max
+        else:
+            fit_mask = np.ones(n_total, dtype=bool)
+            fit_band_fallback = f"T ≤ {req_max:.1f}°C 有效样本不足或温跨 < 3°C，已回退全温区拟合"
+    else:
+        fit_mask = np.ones(n_total, dtype=bool)
+
+    temp = temp_full[fit_mask]
+    dtemp_dt = dtemp_dt_full[fit_mask]
+    gyr = gyr_full[fit_mask]
+    passive_cool = passive_cool_full[fit_mask]
     dT = temp - ref_c
+    dT_full = temp_full - ref_c
     n = int(temp.size)
     temp_span = float(np.max(temp) - np.min(temp))
 
@@ -331,7 +400,8 @@ def identify_thermal_drift(
     axes_res: list[AxisFitResult] = []
     for a_idx, name in enumerate(AXES):
         y = gyr[:, a_idx]
-        # 1) 单变量线性模型：y = b0 + kT * (T - T_ref)
+        y_full = gyr_full[:, a_idx]
+        # 1) 活跃温区单变量线性模型：y = b0 + kT * (T - T_ref)
         X1 = np.column_stack((np.ones(n), dT))
         sol1, _, _, _ = np.linalg.lstsq(X1, y, rcond=None)
         b0, k_t = float(sol1[0]), float(sol1[1])
@@ -339,6 +409,10 @@ def identify_thermal_drift(
         err1 = y - pred1
         rmse_raw = float(np.std(y))
         rmse_lin = float(np.sqrt(np.mean(err1 * err1)))
+
+        # 全温区对照斜率（用于评估 42~52°C 高温尾是否存在非线性偏折）
+        full_fit = _ols_slope(dT_full, y_full)
+        k_t_full = full_fit[1] if full_fit is not None else k_t
 
         # 有效样本数与自相关修正 95% 置信区间
         if n >= 4 and np.std(err1[:-1]) > 1e-12 and np.std(err1[1:]) > 1e-12:
@@ -370,7 +444,7 @@ def identify_thermal_drift(
         else:
             k_t_2, k_dt, rmse_2 = k_t, 0.0, rmse_lin
 
-        # 3) 升/降温回滞检验
+        # 3) 升/降温回滞检验（仅在活跃拟合温区内对比升/降温斜率）
         h_fit = _ols_slope(dT[heat_mask], y[heat_mask])
         c_fit = _ols_slope(dT[cool_mask], y[cool_mask])
         k_heat = h_fit[1] if h_fit is not None else None
@@ -418,57 +492,71 @@ def identify_thermal_drift(
                 recommend_write=recommend,
                 recommended_k_t=k_t if recommend else 0.0,
                 note=note,
+                k_t_full=k_t_full,
             )
         )
 
     delta_max = max(abs(float(np.max(temp)) - ref_c), abs(float(np.min(temp)) - ref_c))
-    t_sec_all: list[np.ndarray] = []
-    heater_all: list[np.ndarray] = []
-    cursor_s = 0.0
-    for run in runs:
-        vm = static_valid_mask(run)
-        if np.count_nonzero(vm) < 5:
-            continue
-        t_local = run.t_center_s[vm] - float(run.t_center_s[vm][0])
-        t_sec_all.append(t_local + cursor_s)
-        h_max = max(1.0, float(run.header.heater_out_max))
-        heater_all.append(100.0 * run.heater_out_mean[vm] / h_max)
-        cursor_s += float(t_local[-1]) + 2.0
-    t_sec = np.concatenate(t_sec_all) if t_sec_all else np.arange(n, dtype=np.float64)
-    heater_pct = np.concatenate(heater_all) if heater_all else np.zeros(n, dtype=np.float64)
     return {
         "ref_temp_c": ref_c,
         "temp_min_c": float(np.min(temp)),
         "temp_max_c": float(np.max(temp)),
         "temp_span_c": temp_span,
+        "full_temp_min_c": full_t_min,
+        "full_temp_max_c": full_t_max,
+        "full_temp_span_c": full_t_span,
+        "fit_temp_max_c": active_fit_max_c,
+        "fit_band_fallback": fit_band_fallback,
+        "cold_baseline": cold_baseline,
         "delta_max_c": round(delta_max, 1),
         "n_valid": n,
+        "n_total_valid": n_total,
         "align_mode": align_mode,
         "axes": axes_res,
         "series": {
             "t_s": t_sec,
-            "temp": temp,
+            "temp": temp_full,
             "heater_pct": heater_pct,
-            "gyr": gyr,
-            "dtemp_dt": dtemp_dt,
-            "cool": passive_cool,
+            "gyr": gyr_full,
+            "dtemp_dt": dtemp_dt_full,
+            "cool": passive_cool_full,
+            "in_fit_band": fit_mask,
+            "cold_baseline": cold_flag_full,
         },
     }
 
 
 def format_thermal_report(res: dict[str, Any]) -> str:
+    band_desc = (
+        f"低温工作区 ≤ {res['fit_temp_max_c']:.1f}°C"
+        if res.get("fit_temp_max_c") is not None
+        else "全温区"
+    )
+    cb = res.get("cold_baseline") or {}
+    cb_txt = (
+        f"冷机起点 {cb['temp_c']:.2f}°C ({'0%PWM静置' if cb.get('tagged') else '推断'} {cb.get('n_windows', 0)}窗)"
+        if cb
+        else "无冷机基线"
+    )
     lines = [
-        f"=== IMU 宽温区温漂辨识结果（对齐={res['align_mode']}，T_ref={res['ref_temp_c']:.1f}°C）===",
-        f"  有效静止窗口: {res['n_valid']} | 温度覆盖: [{res['temp_min_c']:.2f}, {res['temp_max_c']:.2f}] °C (跨度 {res['temp_span_c']:.2f} °C)",
+        f"=== IMU 宽温区温漂辨识结果（对齐={res['align_mode']}，T_ref={res['ref_temp_c']:.1f}°C，拟合段={band_desc}）===",
+        f"  拟合窗口: {res['n_valid']}/{res.get('n_total_valid', res['n_valid'])} | "
+        f"拟合温区: [{res['temp_min_c']:.2f}, {res['temp_max_c']:.2f}] °C (ΔT {res['temp_span_c']:.2f}°C) | "
+        f"全录包: [{res.get('full_temp_min_c', res['temp_min_c']):.2f}, {res.get('full_temp_max_c', res['temp_max_c']):.2f}] °C | {cb_txt}",
     ]
+    if res.get("fit_band_fallback"):
+        lines.append(f"  [提示] {res['fit_band_fallback']}")
+    if cb.get("warm_warning"):
+        lines.append(f"  [提示] {cb['warm_warning']}")
     for a in res["axes"]:
         hc = (
             f"heat={a.k_t_heat:+.2e}, cool={a.k_t_cool:+.2e}"
             if (a.k_t_heat is not None and a.k_t_cool is not None)
             else "单向扫温(无回滞对照)"
         )
+        full_cmp = f" (全温区={a.k_t_full:+.2e})" if (res.get("fit_temp_max_c") is not None and a.k_t_full is not None) else ""
         lines.append(
-            f"  [{a.axis}] b0={a.b0_at_ref:+.6f} rad/s | kT={a.k_t:+.3e} 95%CI=[{a.ci95_lo:+.3e}, {a.ci95_hi:+.3e}] "
+            f"  [{a.axis}] b0={a.b0_at_ref:+.6f} rad/s | kT={a.k_t:+.3e}{full_cmp} 95%CI=[{a.ci95_lo:+.3e}, {a.ci95_hi:+.3e}] "
             f"(N_eff={a.n_eff:.1f}) | RMSE: raw={a.rmse_raw:.2e} -> lin={a.rmse_linear:.2e} -> +dT/dt={a.rmse_with_dt:.2e} "
             f"(kdT={a.k_dt:+.2e}) | {hc} => {a.note}"
         )
@@ -541,6 +629,7 @@ def build_thermal_visual_payload(
             "hysteresis_ok": a.hysteresis_ok,
             "recommend_write": a.recommend_write,
             "recommended_k_t": a.recommended_k_t,
+            "k_t_full": a.k_t_full,
             "note": a.note,
         }
 
@@ -554,13 +643,22 @@ def build_thermal_visual_payload(
         ]
     )
 
+    in_band_arr = S.get("in_fit_band")
+    cold_arr = S.get("cold_baseline")
     return {
         "ref_temp_c": round(float(res["ref_temp_c"]), 2),
         "temp_min_c": round(float(res["temp_min_c"]), 2),
         "temp_max_c": round(float(res["temp_max_c"]), 2),
         "temp_span_c": round(float(res["temp_span_c"]), 2),
+        "full_temp_min_c": round(float(res.get("full_temp_min_c", res["temp_min_c"])), 2),
+        "full_temp_max_c": round(float(res.get("full_temp_max_c", res["temp_max_c"])), 2),
+        "full_temp_span_c": round(float(res.get("full_temp_span_c", res["temp_span_c"])), 2),
+        "fit_temp_max_c": res.get("fit_temp_max_c"),
+        "fit_band_fallback": res.get("fit_band_fallback"),
+        "cold_baseline": res.get("cold_baseline"),
         "delta_max_c": float(res["delta_max_c"]),
         "n_valid": int(res["n_valid"]),
+        "n_total_valid": int(res.get("n_total_valid", res["n_valid"])),
         "align_mode": res["align_mode"],
         "axes": [ax_dict(a) for a in res["axes"]],
         "macros": macros,
@@ -573,6 +671,8 @@ def build_thermal_visual_payload(
             "gyr_z": [round(float(S["gyr"][i, 2]), 6) for i in idx],
             "dtemp_dt": [round(float(S["dtemp_dt"][i]), 5) for i in idx],
             "cool": [1 if bool(S["cool"][i]) else 0 for i in idx],
+            "in_fit_band": [1 if (in_band_arr is None or bool(in_band_arr[i])) else 0 for i in idx],
+            "cold_baseline": [1 if (cold_arr is not None and bool(cold_arr[i])) else 0 for i in idx],
         },
         "runs": [summarize_thermal_run_dict(r) for r in runs],
     }
@@ -610,13 +710,19 @@ def _render_thermal_drift_svg(res: dict[str, Any]) -> str:
         return ly + (1.0 - (v - y0) / max(1e-9, y1 - y0)) * lph
 
     stride = max(1, temp.size // 420)
+    in_band = S.get("in_fit_band")
     for i in range(0, temp.size, stride):
         col = PALETTE["ch_mech"] if cool[i] else PALETTE["ch_cap"]
-        parts.append(f'<circle cx="{lsx(float(temp[i])):.1f}" cy="{lsy(float(gz[i])):.1f}" r="2.1" fill="{col}" fill-opacity="0.72"/>')
-    lx0, lx1 = float(np.min(temp)), float(np.max(temp))
+        op = "0.75" if (in_band is None or bool(in_band[i])) else "0.22"
+        parts.append(f'<circle cx="{lsx(float(temp[i])):.1f}" cy="{lsy(float(gz[i])):.1f}" r="2.1" fill="{col}" fill-opacity="{op}"/>')
+    lx0 = float(res["temp_min_c"])
+    lx1 = float(res["temp_max_c"])
     ly0 = ax_z.b0_at_ref + ax_z.k_t * (lx0 - res["ref_temp_c"])
     ly1 = ax_z.b0_at_ref + ax_z.k_t * (lx1 - res["ref_temp_c"])
     parts.append(f'<line x1="{lsx(lx0):.1f}" y1="{lsy(ly0):.1f}" x2="{lsx(lx1):.1f}" y2="{lsy(ly1):.1f}" stroke="{PALETTE["ember"]}" stroke-width="1.8"/>')
+    if res.get("fit_temp_max_c") is not None and float(np.max(temp)) > lx1 + 0.2:
+        fx = lsx(float(res["fit_temp_max_c"]))
+        parts.append(f'<line x1="{fx:.1f}" y1="{ly}" x2="{fx:.1f}" y2="{ly + lph}" stroke="{PALETTE["warn"]}" stroke-width="1" stroke-dasharray="3,3"/>')
     parts.append(f'<text x="{lx + 2}" y="{ly - 4}" fill="{PALETTE["muted"]}" font-size="9.5" font-family="Consolas,monospace">Gyro Z (rad/s) · kT={ax_z.k_t:+.2e}</text>')
     parts.append(f'<text x="{lx + lpw}" y="{ly - 4}" text-anchor="end" fill="{PALETTE["muted"]}" font-size="9.5" font-family="Consolas,monospace">青=升温 · 蓝=降温 · 橙=拟合</text>')
 
@@ -879,6 +985,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_fit = sub.add_parser("fit", help="离线对齐温度并辨识三轴温漂斜率与 95% 置信区间")
     p_fit.add_argument("files", nargs="+", type=Path)
     p_fit.add_argument("--ref-temp", type=float, default=None)
+    p_fit.add_argument("--fit-max-temp", type=float, default=None, help="拟合温度上限 °C（如 42.0 聚焦低温工作区；默认全温区）")
     p_fit.add_argument("--align", choices=("shift", "edge"), default="shift")
     p_fit.add_argument("--dashboard-dir", type=Path, default=None, help="生成 DASHBOARD.md + SVG 目录")
 
@@ -906,7 +1013,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.cmd == "fit":
         runs = [load_thermal_dump(p) for p in args.files]
-        res = identify_thermal_drift(runs, ref_temp_c=args.ref_temp, align_mode=args.align)
+        res = identify_thermal_drift(
+            runs,
+            ref_temp_c=args.ref_temp,
+            align_mode=args.align,
+            fit_temp_max_c=args.fit_max_temp,
+        )
         print(format_thermal_report(res))
         if args.dashboard_dir is not None:
             md = write_thermal_dashboard(runs, res, args.dashboard_dir)

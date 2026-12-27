@@ -55,6 +55,7 @@ static float last_edge_temp_c;
 static float last_applied_target_c;
 static float nominal_gyro_rate_hz = 1.0f / VQF_GYR_DT;
 static bool exit_requested;
+static bool cooling_hint;
 
 static uint32_t clamp_window_ms(uint32_t ms)
 {
@@ -242,6 +243,16 @@ static void process_cmd(uint32_t tick_ms)
     }
 }
 
+void imu_thermal_id_set_cooling_hint(bool cooling)
+{
+    cooling_hint = cooling;
+}
+
+void imu_thermal_id_set_auto_stage(imu_thermal_auto_stage_t stage)
+{
+    imu_thermal_id_live.auto_stage = (uint8_t)stage;
+}
+
 bool imu_thermal_id_exit_requested(void)
 {
     return exit_requested;
@@ -265,6 +276,7 @@ void imu_thermal_id_init(float gyro_rate_hz)
         has_last_edge_temp = false;
         last_edge_temp_c = 0.0f;
         exit_requested = false;
+        cooling_hint = false;
         /* 上电即自动开始冷机升温全程录制（~23.3 min），不错过上电冷态段。 */
         start_new_run(0U);
         thermal_initialized = true;
@@ -310,7 +322,11 @@ void imu_thermal_id_push_gyro(uint32_t tick_ms, const float gyr[3], bool saturat
     }
 
     win.tick_end_ms = tick_ms;
-    if (imu_thermal_id_live.target_temp_c == 0.0f)
+    if (imu_thermal_id_live.auto_stage == (uint8_t)IMU_THERMAL_AUTO_COLD_HOLD)
+    {
+        win.flags |= IMU_THERMAL_ID_FLAG_COLD_BASELINE;
+    }
+    else if (cooling_hint || imu_thermal_id_live.target_temp_c == 0.0f)
     {
         win.flags |= IMU_THERMAL_ID_FLAG_PASSIVE_COOL;
     }

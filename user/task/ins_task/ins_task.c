@@ -98,6 +98,8 @@ void INS_Task(void *argument)
     mag_online = ist8310_startup_init();
 #endif
 #if IMU_THERMAL_ID_ENABLE != 0U
+    /* 温漂标定模式：在首个温控拍前立即关断加热，确保先记录加热前的真实冷机初始温度。 */
+    heater_set_target_temp(0.0f);
     (void)ThermalId_TaskStart();
 #endif
     last_heater_tick = osKernelGetTickCount();

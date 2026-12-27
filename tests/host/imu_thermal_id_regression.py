@@ -105,7 +105,9 @@ int main(int argc, char **argv)
         }
     }
 
-    /* 窗口 2（2000..2999 ms）：SWD 写 target_temp_c = 0.0f -> 自然降温模式，加热 PWM 关断。 */
+    /* 窗口 2（2000..2999 ms）：先验证 COLD_HOLD 下 target=0 仅置 FLAG_COLD_BASELINE 不误置 PASSIVE_COOL，
+     * 再切回普通降温模式验证 PASSIVE_COOL 置位。 */
+    imu_thermal_id_set_auto_stage(IMU_THERMAL_AUTO_COLD_HOLD);
     imu_thermal_id_ctrl.target_temp_c = 0.0f;
     for (uint32_t ms = 2000U; ms < 3000U; ms++)
     {
@@ -122,17 +124,31 @@ int main(int argc, char **argv)
         }
     }
 
-    /* 窗口 3：测试超限目标 70 °C 被安全钳位至 55 °C，再发 STOP 冻结到 DONE。 */
+    /* 窗口 3（3000..3999 ms）：切换至降温阶段，target=0 -> 置位 FLAG_PASSIVE_COOL 且不置 COLD_BASELINE。 */
+    imu_thermal_id_set_auto_stage(IMU_THERMAL_AUTO_RAMP_DOWN);
+    for (uint32_t ms = 3000U; ms < 4000U; ms++)
+    {
+        const float gyr[3] = {0.001f, 0.002f, -0.003f};
+        imu_thermal_id_push_gyro(ms, gyr, false);
+        imu_thermal_id_push_accel(acc_still);
+        if (ms == 3250U)
+        {
+            imu_thermal_id_push_temp(ms, 26.125f, true, 0.0f, false, false);
+        }
+    }
+
+    /* 窗口 4：测试超限目标 70 °C 被安全钳位至 55 °C，再发 STOP 冻结到 DONE。 */
+    imu_thermal_id_set_auto_stage(IMU_THERMAL_AUTO_MANUAL);
     imu_thermal_id_ctrl.target_temp_c = 70.0f;
     const float gyr_end[3] = {0.001f, 0.002f, -0.003f};
-    imu_thermal_id_push_gyro(3000U, gyr_end, false);
+    imu_thermal_id_push_gyro(4000U, gyr_end, false);
     assert(fabsf(imu_thermal_id_live.target_temp_c - (TEMP_LIMIT_C - 5.0f)) < 1e-4f);
-    imu_thermal_id_push_temp(3000U, 26.250f, true, 100.0f, false, false);
+    imu_thermal_id_push_temp(4000U, 26.250f, true, 100.0f, false, false);
 
     imu_thermal_id_ctrl.cmd = IMU_THERMAL_ID_CMD_STOP;
-    imu_thermal_id_push_gyro(3050U, gyr_end, false);
+    imu_thermal_id_push_gyro(4050U, gyr_end, false);
     assert(imu_thermal_id_log.header.state == IMU_THERMAL_ID_DONE);
-    assert(imu_thermal_id_log.header.count == 4U);
+    assert(imu_thermal_id_log.header.count == 5U);
 
     /* 检验窗口 0 逐样本标准差与温度跳变沿。 */
     const imu_thermal_id_sample_t *s0 = &imu_thermal_id_log.samples[0];
@@ -143,15 +159,19 @@ int main(int argc, char **argv)
     assert(s0->temp_edge_tick_ms == 500U);
     assert((s0->flags & IMU_THERMAL_ID_FLAG_ACC_MOTION) == 0U);
 
-    /* 检验窗口 1 运动检测与窗口 2 主动降温标志。 */
+    /* 检验窗口 1 运动检测、窗口 2 加热前冷机基线、窗口 3 主动降温标志。 */
     assert((imu_thermal_id_log.samples[1].flags & IMU_THERMAL_ID_FLAG_ACC_MOTION) != 0U);
     assert(imu_thermal_id_log.samples[1].acc_dev_cmps2 >= 195U);
-    assert((imu_thermal_id_log.samples[2].flags & IMU_THERMAL_ID_FLAG_PASSIVE_COOL) != 0U);
+    assert((imu_thermal_id_log.samples[2].flags & IMU_THERMAL_ID_FLAG_COLD_BASELINE) != 0U);
+    assert((imu_thermal_id_log.samples[2].flags & IMU_THERMAL_ID_FLAG_PASSIVE_COOL) == 0U);
     assert(imu_thermal_id_log.samples[2].heater_out_mean == 0U);
+    assert((imu_thermal_id_log.samples[3].flags & IMU_THERMAL_ID_FLAG_PASSIVE_COOL) != 0U);
+    assert((imu_thermal_id_log.samples[3].flags & IMU_THERMAL_ID_FLAG_COLD_BASELINE) == 0U);
+    assert(imu_thermal_id_log.samples[3].heater_out_mean == 0U);
 
     /* 验证 CMD_EXIT 恢复默认目标并置位退出请求。 */
     imu_thermal_id_ctrl.cmd = IMU_THERMAL_ID_CMD_EXIT;
-    imu_thermal_id_push_gyro(3100U, gyr_end, false);
+    imu_thermal_id_push_gyro(4100U, gyr_end, false);
     assert(imu_thermal_id_exit_requested());
     assert(fabsf(imu_thermal_id_live.target_temp_c - TEMP_TARGET_C) < 1e-4f);
 
@@ -293,11 +313,11 @@ def main() -> None:
 
         # 验证 Python 端无损解析 C 端真实 CCMRAM 结构体二进制输出
         c_run = tid.load_thermal_dump(dump_bin)
-        assert c_run.header.count == 4
+        assert c_run.header.count == 5
         assert abs(float(c_run.gyr_std[0, 0]) - 0.01) < 1e-4
         assert abs(float(c_run.temp_edge_tick_ms[0]) - 500.0) < 1e-3
         vm = tid.static_valid_mask(c_run)
-        assert bool(vm[0]) is True and bool(vm[1]) is False and bool(vm[2]) is True
+        assert bool(vm[0]) is True and bool(vm[1]) is False and bool(vm[2]) is True and bool(vm[3]) is True
 
         # 场景 A：真实温漂 + 升/降温往返 + 1.28 s 阶梯量化 + 运动异常窗剔除
         true_kt = (1.8e-4, -1.2e-4, 2.6e-4)
@@ -338,7 +358,54 @@ def main() -> None:
             assert ax.hysteresis_ok is False
             assert ax.recommend_write is False
 
-    print("IMU 温漂标定回归: C前端(逐样本std/跳变沿/运动检测/扫温安全钳位/二进制布局) + 离线辨识(显著性/回滞/看板导出) 全部通过")
+        # 场景 D：低温工作区截断拟合 (<=42°C) + 加热前冷机基线提取（42..52°C 存在高温弯曲时不拉偏低温工作斜率）
+        rng = np.random.default_rng(77)
+        t_cold = np.full(20, 24.0)
+        t_up = np.linspace(24.0, 52.0, 180)
+        t_dn = np.linspace(52.0, 27.0, 180)
+        t_seq = np.concatenate((t_cold, t_up, t_dn))
+        k_low = 2.5e-4
+        k_hi = 8.5e-4
+        samples_nl = []
+        for i, tv in enumerate(t_seq):
+            if tv <= 42.0:
+                val = 0.005 + k_low * (tv - 40.0)
+            else:
+                val = 0.005 + k_low * (42.0 - 40.0) + k_hi * (tv - 42.0)
+            val += float(rng.normal(0.0, 2.5e-5))
+            flags = tid.FLAG_TEMP_VALID
+            if i < 20:
+                flags |= tid.FLAG_COLD_BASELINE
+            elif i >= 200:
+                flags |= tid.FLAG_PASSIVE_COOL
+            samples_nl.append(
+                (i * 1000, 0, val, val, val, 0.001, 0.001, 0.001, float(tv), 999, 1000, 0 if i < 20 else 600, 4, flags)
+            )
+        nl_path = d / "sweep_nl.bin"
+        nl_path.write_bytes(
+            tid.pack_thermal_bytes(
+                tid.ThermalIdHeader(
+                    magic=tid.TMID_MAGIC, version=tid.TMID_VERSION,
+                    header_size=tid.HEADER_SIZE, sample_size=tid.SAMPLE_SIZE,
+                    capacity=1400, count=len(samples_nl), window_ms=1000, state=2,
+                    start_tick_ms=0, stop_tick_ms=len(samples_nl) * 1000,
+                    dropped_gyro=0, temp_edge_total=0, ref_temp_target_c=40.0,
+                    heater_out_max=1000.0, gyro_rate_hz=1000.0, run_id=2,
+                ),
+                samples_nl,
+            )
+        )
+        res_nl = tid.identify_thermal_drift([tid.load_thermal_dump(nl_path)], fit_temp_max_c=42.0)
+        assert res_nl["cold_baseline"]["tagged"] is True
+        assert abs(res_nl["cold_baseline"]["temp_c"] - 24.0) < 0.2
+        assert res_nl["fit_temp_max_c"] == 42.0
+        assert res_nl["delta_max_c"] <= 16.5
+        for ax in res_nl["axes"]:
+            assert abs(ax.k_t - k_low) < 2.0e-5, f"low-band kT distorted: {ax.k_t}"
+            assert ax.k_t_full is not None and ax.k_t_full > 3.5e-4
+            assert ax.recommend_write is True
+
+    print("IMU 温漂标定回归: C前端(逐样本std/跳变沿/冷机基线/运动检测/扫温安全钳位/二进制布局) + 离线辨识(显著性/回滞/低温工作区拟合/看板导出) 全部通过")
 
 
 if __name__ == "__main__":

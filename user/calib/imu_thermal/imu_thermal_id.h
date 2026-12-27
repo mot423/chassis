@@ -19,8 +19,9 @@
 #define IMU_THERMAL_ID_FLAG_HEATER_FAULT  (1U << 2U) /* 窗内加热器处于故障锁存态 */
 #define IMU_THERMAL_ID_FLAG_GYRO_SAT      (1U << 3U) /* 窗内出现过陀螺饱和样本 */
 #define IMU_THERMAL_ID_FLAG_ACC_MOTION    (1U << 4U) /* 窗内加速度模长偏离 g 超出 CAL_ACC_TOL_MS2 */
-#define IMU_THERMAL_ID_FLAG_PASSIVE_COOL  (1U << 5U) /* 窗内处于主动降温模式（target_temp_c == 0） */
+#define IMU_THERMAL_ID_FLAG_PASSIVE_COOL  (1U << 5U) /* 窗内处于降温段（PID 慢降温或关加热自然降温） */
 #define IMU_THERMAL_ID_FLAG_TEMP_IN_TOL   (1U << 6U) /* 窗口末拍满足 |T - target| <= TEMP_TOL_C */
+#define IMU_THERMAL_ID_FLAG_COLD_BASELINE (1U << 7U) /* 加热前冷机基线静置段（0% PWM，记录起点冷温与零偏） */
 
 typedef enum
 {
@@ -36,6 +37,16 @@ typedef enum
     IMU_THERMAL_ID_CMD_STOP  = 2U, /* 提前冻结录制到 DONE */
     IMU_THERMAL_ID_CMD_EXIT  = 3U  /* 冻结录制、恢复默认恒温目标并请求任务自删退出 */
 } imu_thermal_id_cmd_t;
+
+typedef enum
+{
+    IMU_THERMAL_AUTO_MANUAL    = 0U, /* 上位机手动控制 */
+    IMU_THERMAL_AUTO_RAMP_UP   = 1U, /* 冷机平滑升温（低温工作区加密，高区平稳上探至 52 °C） */
+    IMU_THERMAL_AUTO_SOAK      = 2U, /* 顶部 52 °C 稳态保温（热平衡） */
+    IMU_THERMAL_AUTO_RAMP_DOWN = 3U, /* PID 控速慢降温（回落至冷机初温 +3 °C，完整覆盖低温区） */
+    IMU_THERMAL_AUTO_DONE      = 4U, /* 自动扫温完成已冻结 */
+    IMU_THERMAL_AUTO_COLD_HOLD = 5U  /* 加热前冷机基线静置（0% PWM，先记录真实冷机起点温度） */
+} imu_thermal_auto_stage_t;
 
 typedef struct
 {
@@ -110,7 +121,7 @@ typedef struct
     uint8_t state;              /* 当前状态 */
     uint8_t flags;              /* 最新窗口状态标志 */
     uint8_t acc_dev_cmps2;      /* 最近一窗加速度模长最大偏差，cm/s² */
-    uint8_t reserved;
+    uint8_t auto_stage;         /* imu_thermal_auto_stage_t（自动扫温阶段镜像） */
 } imu_thermal_id_live_t;
 
 extern imu_thermal_id_log_t imu_thermal_id_log;
@@ -123,6 +134,8 @@ void imu_thermal_id_push_gyro(uint32_t tick_ms, const float gyr[3], bool saturat
 void imu_thermal_id_push_accel(const float acc[3]);
 void imu_thermal_id_push_temp(uint32_t tick_ms, float temp_c, bool valid,
                               float heater_output, bool heater_fault, bool temp_in_tol);
+void imu_thermal_id_set_cooling_hint(bool cooling);
+void imu_thermal_id_set_auto_stage(imu_thermal_auto_stage_t stage);
 bool imu_thermal_id_exit_requested(void);
 
 #endif

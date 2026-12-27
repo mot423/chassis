@@ -117,13 +117,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <title>EmberProbe · IMU Calib &amp; Thermal ID</title>
 <style>
 __EMBERPROBE_BASE_CSS__
-.bias-steps{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;margin-bottom:6px}
-.bias-step{padding:3px 6px;border-radius:3px;border:1px solid var(--border);background:var(--bg-0);font-size:10px;color:var(--dim);display:flex;align-items:center;justify-content:space-between;gap:4px}
-.bias-step.active{border-color:var(--ember);color:var(--ember-hi);background:rgba(224,122,47,.12);font-weight:600}
-.bias-step.done{border-color:rgba(78,201,176,.45);color:var(--ok);background:rgba(78,201,176,.09)}
-.bias-step.fail{border-color:rgba(244,135,113,.55);color:var(--err);background:rgba(244,135,113,.12)}
-.bias-grid{display:grid;grid-template-columns:minmax(220px,1.05fr) minmax(240px,1fr);gap:8px;align-items:stretch}
-@media (max-width:860px){.bias-grid{grid-template-columns:1fr}}
+.bias-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(250px,100%),1fr));gap:8px;align-items:stretch}
+.bias-grid>*,.ci-grid>*{min-width:0}
+.ci-grid{display:grid;grid-template-columns:minmax(210px,280px) minmax(0,1fr);gap:8px;align-items:start}
+.manual-box{margin-top:6px;padding:5px 6px;border-radius:3px;background:var(--panel);border:1px solid var(--border-subtle)}
+.manual-box summary{cursor:pointer;font-size:10.5px;color:var(--muted);user-select:none}
+.manual-box[open] summary{margin-bottom:5px;color:var(--text)}
+@media (max-width:1120px){.ci-grid{grid-template-columns:minmax(0,1fr)}}
 </style>
 </head>
 <body>
@@ -135,26 +135,20 @@ __EMBERPROBE_BASE_CSS__
         <path d="M1.5 9.5H4.2L5.8 4.2L8.2 12L10.3 6.8L11.8 9.5H14.5" stroke="#e07a2f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
     </span>
-    <span>EmberProbe · IMU Calib &amp; Thermal ID</span>
+    <span>IMU Calib / Thermal</span>
     <span id="modeBadge" class="tag b-ember"><span class="led led-ember"></span>LIVE</span>
     <span id="elfBadge" class="tag" style="cursor:pointer" title="点击立即刷新/重连板端" onclick="manualReconnect()"><span class="led led-idle"></span>未连接</span>
   </div>
 
   <div class="toolbar-actions" id="topActions">
-    <input id="inpTargetC" type="number" step="1" min="-1" max="55" value="52" style="width:54px" title="目标温度 °C（0=自然降温，<0=恢复默认，15..55=恒温）">
-    <button class="btn-ember" onclick="setTargetTemp(Number(document.getElementById('inpTargetC').value))" title="下发扫温目标温度">设温</button>
-    <button onclick="setTargetTemp(0)" title="关加热 PWM 进入自然降温">自然降温</button>
-    <button onclick="setTargetTemp(-1)" title="恢复默认恒温目标 TEMP_TARGET_C">恢复默认</button>
-    <span class="sep"></span>
-    <button id="btnCmdStart" onclick="sendCmd(1)" title="清空旧缓冲并重新开始扫温录制">重录</button>
-    <button id="btnCmdStop" onclick="sendCmd(2)" title="提前冻结当前录制到 DONE">冻结</button>
-    <button onclick="sendCmd(3)" title="冻结录制、恢复默认恒温并退出标定任务">退出</button>
-    <span class="sep"></span>
-    <input id="inpTag" value="sweep" style="width:68px" title="拉取录包文件名前缀">
-    <button class="btn-ok" id="btnPull" onclick="pullLog()" title="无线切片拉取 imu_thermal_id_log">拉取</button>
+    <span id="autoStageBadge" class="tag b-ember" title="板端全自动平滑斜坡扫温状态">自动扫温 · 待连接</span>
+    <button id="btnCmdStart" class="btn-ember" onclick="sendCmd(1)" title="清空旧缓冲并从当前冷机温度重新启动全自动往返扫温">重新自动扫温</button>
+    <button id="btnCmdStop" onclick="sendCmd(2)" title="提前冻结当前录制到 DONE（触发自动拉取与拟合）">提前冻结</button>
+    <button class="btn-ok" id="btnPull" onclick="pullLog()" title="手动立即无线切片拉取 imu_thermal_id_log">拉取</button>
     <span class="sep"></span>
     <button class="btn-ghost" onclick="addEmberWatches()" title="挂载温漂实时变量到 EmberProbe 曲线">挂载曲线</button>
     <button class="btn-ghost" onclick="exportHtmlReport()" title="保存离线报告并刷新 DASHBOARD.md">保存报告</button>
+    <button class="btn-ghost" id="btnClearView" onclick="openClearModal()" title="清空上一次标定的画布残留或清理历史录包">清空历史</button>
   </div>
 </header>
 
@@ -241,15 +235,15 @@ __EMBERPROBE_BASE_CSS__
             </div>
           </div>
           <div class="plot-bd">
-            <div class="bias-steps" id="biasSteps">
-              <div class="bias-step" id="bsSelf"><span>1. 静态自检</span><span id="bsSelfVal">--</span></div>
-              <div class="bias-step" id="bsWarm"><span>2. 恒温预热 (1声)</span><span id="bsWarmVal">--</span></div>
-              <div class="bias-step" id="bsSamp"><span>3. 10s 采样 (2声)</span><span id="bsSampVal">--</span></div>
-              <div class="bias-step" id="bsDone"><span>4. 交接正式 (3声)</span><span id="bsDoneVal">--</span></div>
+            <div class="step-strip" id="biasSteps">
+              <div class="step-pill" id="bsSelf"><span>1. 静态自检</span><span id="bsSelfVal">--</span></div>
+              <div class="step-pill" id="bsWarm"><span>2. 恒温预热</span><span id="bsWarmVal">--</span></div>
+              <div class="step-pill" id="bsSamp"><span>3. 10s 采样</span><span id="bsSampVal">--</span></div>
+              <div class="step-pill" id="bsDone"><span>4. 交接正式</span><span id="bsDoneVal">--</span></div>
             </div>
-            <div class="gauge-box" style="margin-bottom:6px">
+            <div class="gauge-box" style="margin:0 0 4px">
               <div class="gauge-hd"><span id="biasGaugeLabel">静止零偏进度（开启 CAL_ON_STARTUP 后自动监测）</span><span id="biasGaugePct">0%</span></div>
-              <div class="progress-wrap"><div class="progress-bar" id="biasProgress"></div></div>
+              <div class="wf-prog-wrap"><div class="wf-prog-bar" id="biasProgress"></div></div>
             </div>
             <div class="bias-grid">
               <div style="display:flex;flex-direction:column;gap:4px">
@@ -278,6 +272,12 @@ __EMBERPROBE_BASE_CSS__
           <div class="plot-hd" draggable="true">
             <span class="plot-title"><span class="plot-grip">⋮⋮</span>扫温与陀螺时序</span>
             <div class="plot-actions">
+              <div class="seg-group" title="切换实时流波形与已拉取拟合波形">
+                <button class="seg-btn active" data-wsrc="auto" onclick="setWaveSource('auto')">自动</button>
+                <button class="seg-btn" data-wsrc="live" onclick="setWaveSource('live')">实时</button>
+                <button class="seg-btn" data-wsrc="fit" onclick="setWaveSource('fit')">拟合</button>
+              </div>
+              <span id="waveAutoBadge" class="tag">待机</span>
               <span id="cursorTimeBadge" class="tag">t=--</span>
               <button class="icon-btn" data-act="span" onclick="togglePanelSpan('wave')" title="切换跨列 / 半宽">⇄</button>
               <button class="icon-btn" data-act="solo" onclick="togglePanelSolo('wave')" title="独显 / 还原">⤢</button>
@@ -285,6 +285,26 @@ __EMBERPROBE_BASE_CSS__
             </div>
           </div>
           <div class="plot-bd">
+            <div class="step-strip" id="thermalAutoSteps">
+              <div class="step-pill" id="tsColdHold"><span>1. 冷机基线 0%PWM</span><span id="tsColdHoldVal">20 s</span></div>
+              <div class="step-pill" id="tsRampUp"><span>2. 低温加密升温 ↗52°C</span><span id="tsRampUpVal">+0.08/0.14</span></div>
+              <div class="step-pill" id="tsSoak"><span>3. 顶部保温 52°C</span><span id="tsSoakVal">30 s</span></div>
+              <div class="step-pill" id="tsRampDown"><span>4. 慢降温回低温区 ↘</span><span id="tsRampDownVal">至 T0+3°C</span></div>
+              <div class="step-pill" id="tsAutoDone"><span>5. 自动冻结拟合</span><span id="tsAutoDoneVal">恢复 40°C</span></div>
+            </div>
+            <div class="gauge-box" id="thermalAutoGauge" style="margin:0 0 4px">
+              <div class="gauge-hd">
+                <span id="thermalAutoLabel">全自动扫温进度（先记录加热前冷机温度，再扫至 52°C 并回落低温区）</span>
+                <span id="thermalAutoPct">0% · --</span>
+              </div>
+              <div class="wf-prog-wrap" title="0-6% 加热前冷机静置 | 6-44% 低温加密升温至52°C | 44-50% 顶部保温 | 50-96% 慢降温回低温区 | 96-100% 自动拟合">
+                <div class="wf-prog-bar" id="thermalAutoBar"></div>
+                <span class="wf-prog-tick" style="left:6%"></span>
+                <span class="wf-prog-tick" style="left:44%"></span>
+                <span class="wf-prog-tick" style="left:50%"></span>
+                <span class="wf-prog-tick" style="left:96%"></span>
+              </div>
+            </div>
             <div class="channel-strip" title="单击开关通道，双击独显单通道">
               <div class="ch-pill" data-ch="gx" onclick="toggleChannel('gx')" ondblclick="soloChannel('gx')">
                 <span class="ch-bar" style="background:var(--ch-k1)"></span><span class="ch-name">gyr_x</span><span class="ch-val" id="cvValX">--</span>
@@ -298,7 +318,7 @@ __EMBERPROBE_BASE_CSS__
               <div class="ch-right">
                 <span>T <b id="cvValT" style="color:var(--ember-hi)">--</b></span>
                 <span>PWM <b id="cvValPwm" style="color:var(--text-bright)">--</b></span>
-                <span style="color:var(--info)">■ 降温段</span>
+                <span style="color:var(--info)">■ 降温段(PID慢降)</span>
               </div>
             </div>
 
@@ -310,7 +330,7 @@ __EMBERPROBE_BASE_CSS__
             <div id="tempBlock">
               <div class="inner-sash" id="tempSash" title="上下拖拽调整陀螺与温度高度比例"></div>
               <div class="sub-bar" style="margin:2px 0 3px">
-                <span>温度 <span style="color:var(--ember-hi)">T(°C)</span> 与加热 <span style="color:var(--ch-k2)">PWM(%)</span></span>
+                <span>温度 <span style="color:var(--ember-hi)">T(°C)</span> · 期望 <span style="color:var(--ok)">--T_ref</span> · 加热 <span style="color:var(--ch-k2)">PWM(%)</span></span>
                 <span id="tempSummary">温跨 --</span>
               </div>
               <div class="canvas-well">
@@ -379,7 +399,7 @@ __EMBERPROBE_BASE_CSS__
               <button class="icon-btn" onclick="toggleWindow('ci')" title="隐藏窗口">×</button>
             </div>
           </div>
-          <div class="plot-bd" style="display:grid;grid-template-columns:minmax(220px,290px) minmax(0,1fr);gap:8px;align-items:start">
+          <div class="plot-bd ci-grid">
             <div class="canvas-well"><canvas id="cvCi"></canvas></div>
             <div style="overflow-x:auto">
               <table class="metrics" id="metricsTable">
@@ -416,7 +436,7 @@ __EMBERPROBE_BASE_CSS__
         <span class="sec-title"><span class="chev">▾</span><span class="led led-idle" id="pollLed"></span>LIVE WATCH</span>
         <span class="row" onclick="event.stopPropagation()">
           <label class="row" style="gap:3px;font-size:10.5px;font-weight:400;color:var(--muted);cursor:pointer">
-            <input type="checkbox" id="chkPoll" onchange="togglePoll()">轮询
+            <input type="checkbox" id="chkPoll" checked onchange="togglePoll()">轮询
           </label>
           <select id="selPollMs" style="height:19px;padding:0 3px;font-size:10px" onchange="if(document.getElementById('chkPoll').checked) togglePoll()">
             <option value="500">0.5s</option>
@@ -427,6 +447,12 @@ __EMBERPROBE_BASE_CSS__
         </span>
       </div>
       <div class="sec-bd">
+        <div class="row" style="justify-content:space-between;margin-bottom:5px;padding-bottom:4px;border-bottom:1px solid var(--border-subtle)">
+          <label class="row" style="gap:4px;font-size:10.5px;color:var(--ok);cursor:pointer" title="板端自动扫温冻结 (DONE) 后自动拉取并拟合全部温漂曲线">
+            <input type="checkbox" id="chkAutoFit" checked>扫完自动拉取并拟合
+          </label>
+          <input id="inpTag" value="sweep" style="width:62px;height:20px;font-size:10.5px" title="手动拉取录包文件名前缀">
+        </div>
         <table class="watch">
           <tbody>
             <tr><td class="wk"><span class="wbar" style="background:var(--ember)"></span>temp_c</td><td class="wv" id="kpiTemp">--<span class="wunit">°C</span></td></tr>
@@ -441,6 +467,16 @@ __EMBERPROBE_BASE_CSS__
           <div class="gauge-hd"><span id="gaugeLabel">CCMRAM</span><span id="gaugePct">0% (0/1400)</span></div>
           <div class="progress-wrap"><div class="progress-bar" id="recProgress"></div></div>
         </div>
+        <details class="manual-box">
+          <summary>手动温度覆盖 / 退出任务（点击将退出自动斜坡）</summary>
+          <div class="row" style="gap:4px">
+            <input id="inpTargetC" type="number" step="1" min="-1" max="55" value="52" style="width:52px" title="目标温度 °C（0=自然降温，<0=恢复默认，15..55=恒温）">
+            <button class="btn-mini" onclick="setTargetTemp(Number(document.getElementById('inpTargetC').value))">设温</button>
+            <button class="btn-mini" onclick="setTargetTemp(0)">自然降温</button>
+            <button class="btn-mini" onclick="setTargetTemp(-1)">恢复40°C</button>
+            <button class="btn-ghost btn-mini" onclick="sendCmd(3)">退出</button>
+          </div>
+        </details>
         <div class="run-meta" id="liveSub" style="margin-top:5px">等待板端遥测</div>
         <div class="toast" id="liveToast"></div>
       </div>
@@ -470,13 +506,21 @@ __EMBERPROBE_BASE_CSS__
 
         <div id="fitControls">
           <div class="row" style="margin-bottom:5px">
+            <select id="optFitMaxTemp" style="flex:1" onchange="markOptionsDirty()" title="优先聚焦正式工况低温升温段拟合，同时保留 42~52°C 全温区散点与斜率对照">
+              <option value="42" selected>拟合段: 低温工作区 ≤42°C (推荐)</option>
+              <option value="40">拟合段: 严格工作区 ≤40°C</option>
+              <option value="">拟合段: 全温区 (含 42~52°C)</option>
+            </select>
+          </div>
+          <div class="row" style="margin-bottom:5px">
             <select id="optAlign" style="flex:1" onchange="markOptionsDirty()" title="0.78 Hz 温度与 1 kHz 陀螺对齐方式">
               <option value="shift" selected>对齐: shift (-0.76s ZOH)</option>
               <option value="edge">对齐: edge (1.28s 跳变沿)</option>
             </select>
-            <input id="optRefTemp" type="number" step="0.5" placeholder="T_ref °C" style="width:78px" oninput="markOptionsDirty()" title="参考温度（留空取文件头 TEMP_TARGET_C）">
+            <input id="optRefTemp" type="number" step="0.5" placeholder="T_ref °C" style="width:78px" oninput="markOptionsDirty()" title="参考温度（留空取文件头 TEMP_TARGET_C=40°C）">
           </div>
         </div>
+        <div class="run-meta" id="coldBaselineInfo" style="margin-bottom:5px">冷机起点基线：待拟合</div>
 
         <div class="row">
           <button style="flex:1" onclick="copyMacros()">复制 C 宏</button>
@@ -530,10 +574,31 @@ __EMBERPROBE_BASE_CSS__
   </div>
 </div>
 
+<div class="modal-bg" id="clearModal" onclick="if(event.target===this) closeClearModal()">
+  <div class="modal" role="dialog" aria-modal="true" style="max-width:440px">
+    <div class="modal-hd">
+      <span style="font-size:12px;font-weight:600;color:var(--text-bright)">清空标定画面与历史残留</span>
+      <button class="btn-ghost btn-mini" onclick="closeClearModal()">✕</button>
+    </div>
+    <div class="modal-bd" style="font-size:11.5px;line-height:1.6;color:var(--text)">
+      <p style="margin:0 0 8px">当前 <code style="color:var(--ember-hi)">thermal_id_logs/</code> 中有 <b id="clearBinCount">0</b> 个历史录包。</p>
+      <ul style="margin:0;padding-left:16px;color:var(--muted)">
+        <li><b>仅清空画面</b>：清除当前全部曲线、散点、实时轨迹与拟合结果，<b>保留</b>磁盘 <code>.bin</code> 录包。</li>
+        <li><b>彻底清理目录</b>：删除历史 <code>.bin</code>、<code>DASHBOARD.md</code> 与 <code>_charts/*.svg</code>（保留已归档离线 HTML 报告），从零开始新一轮标定。</li>
+      </ul>
+    </div>
+    <div class="modal-ft">
+      <button onclick="closeClearModal()">取消</button>
+      <button class="btn-ember" onclick="executeClear(false)">仅清空画面</button>
+      <button class="btn-danger" onclick="executeClear(true)">彻底清理录包与画面</button>
+    </div>
+  </div>
+</div>
+
 <script>
 const EMBEDDED_REPORT = __EMBEDDED_JSON__;
 const IS_STATIC = EMBEDDED_REPORT !== null;
-const LAYOUT_KEY = "emberprobe_thermal_id_layout_v2";
+const LAYOUT_KEY = "emberprobe_thermal_id_layout_v3";
 
 const CH_COLORS = {
   gx: "#d7ba7d",
@@ -550,11 +615,11 @@ const RUN_COLORS = ["#4ec9b0", "#e07a2f", "#569cd6", "#d7ba7d", "#c586c0", "#9cd
 const DEFAULT_LAYOUT = () => ({
   preset: "all",
   gridCols: "auto",
-  visible: { bias: true, wave: true, scatter: true, grad: true, ci: true },
+  visible: { wave: true, scatter: true, grad: true, ci: true, bias: true },
   showTemp: true,
-  spans: { bias: true, wave: true, scatter: false, grad: false, ci: true },
-  order: ["bias", "wave", "scatter", "grad", "ci"],
-  heights: { bias: 130, wave: 210, temp: 96, scatter: 195, grad: 195, ci: 185 },
+  spans: { wave: true, scatter: false, grad: false, ci: true, bias: true },
+  order: ["wave", "scatter", "grad", "ci", "bias"],
+  heights: { wave: 210, temp: 96, scatter: 195, grad: 195, ci: 185, bias: 130 },
   solo: null,
   inspectorOpen: true,
   inspectorWidth: 316,
@@ -581,6 +646,12 @@ function loadLayout() {
 const state = {
   live: null,
   calibHistory: [],
+  liveSeries: { runId: -1, t0Tick: null, lastTick: -1, t_s: [], gyr_x: [], gyr_y: [], gyr_z: [], temp: [], target: [], heater_pct: [], cool: [] },
+  waveSource: "auto",
+  thermalTracker: { runId: -1, coldHoldStartMs: null, coldStartC: null, soakStartMs: null, coolStartC: null, lastAst: -1 },
+  sawThermalRecording: false,
+  autoPullInFlight: false,
+  autoPulledKey: (() => { try { return sessionStorage.getItem("thermal_auto_pulled_key") || ""; } catch (_) { return ""; } })(),
   runs: [],
   enabled: {},
   fit: null,
@@ -912,11 +983,13 @@ function updatePipeline() {
     const f = Number(L.flags || 0);
     const stdOk = Number(L.gyr_std_max || 0) <= 0.0175 && (f & 16) === 0;
     const tempOk = (f & 1) !== 0 && (f & 4) === 0;
+    const ast = Number(L.auto_stage ?? 0);
+    const arrow = ast === 1 ? "↗" : (ast === 2 ? "═" : (ast === 3 ? "↘" : "→"));
+    const autoShort = ["手动", "升温↗", "保温═", "慢降↘", "完成"];
     setStage("st1", stdOk ? "ok" : "warn", `σ=${Number(L.gyr_std_max || 0).toFixed(4)}`);
-    setStage("st2", tempOk ? "ok" : "err", `${Number(L.temp_c || 0).toFixed(1)}→${Number(L.target_temp_c || 0).toFixed(0)}°C`);
-    const stNames = ["IDLE", "REC", "DONE"];
+    setStage("st2", tempOk ? "ok" : "err", `${Number(L.temp_c || 0).toFixed(1)}${arrow}${Number(L.target_temp_c || 0).toFixed(1)}°C`);
     const st = Number(L.state ?? C?.state ?? 0);
-    setStage("st3", st === 1 ? "ember led-pulse" : (st === 2 ? "ok" : "idle"), `${stNames[st] || st} ${L.progress_pct || 0}%`);
+    setStage("st3", st === 1 ? "ember led-pulse" : (st === 2 ? "ok" : "idle"), `${autoShort[ast] || "REC"} ${L.progress_pct || 0}%`);
     const cons = state.live.firmwareConsistency || "unknown";
     setStage("st4", cons === "mismatch" ? "err" : "ok", cons === "mismatch" ? "ELF 失配!" : cons);
   } else if (hasCalib) {
@@ -1001,7 +1074,7 @@ function renderCalibLive() {
 
   const setStep = (id, cls, val) => {
     const el = document.getElementById(id);
-    el.className = "bias-step" + (cls ? " " + cls : "");
+    el.className = "step-pill" + (cls ? " " + cls : "");
     document.getElementById(id + "Val").textContent = val;
   };
   setStep("bsSelf", st === 1 ? "active" : (Number(B.selftest_ok) ? "done" : (st === 5 ? "fail" : "")), Number(B.selftest_ok) ? "OK" : (st === 1 ? "运行" : "--"));
@@ -1056,7 +1129,154 @@ function renderLive() {
     document.getElementById("kpiTarget").innerHTML = `${Number(L.target_temp_c || 0).toFixed(1)}<span class="wunit">°C</span>`;
     const stNames = ["IDLE", "RECORDING", "DONE"];
     const st = Number(L.state ?? C?.state ?? 0), cnt = Number(C?.count ?? 0), pct = Number(L.progress_pct || 0);
-    document.getElementById("kpiState").innerHTML = `<span style="color:${st === 1 ? "var(--ember-hi)" : (st === 2 ? "var(--ok)" : "var(--muted)")};font-weight:600">${stNames[st] || st}</span>`;
+    const ast = Number(L.auto_stage ?? 0);
+    const autoLong = {
+      0: "手动控制",
+      5: "自动 · 冷机基线 0%PWM",
+      1: "自动 · 低温加密升温 ↗",
+      2: "自动 · 52°C 保温 30s",
+      3: "自动 · 慢降温回低温区 ↘",
+      4: "自动 · 扫温完成"
+    };
+    const autoCls = ast === 4 ? "b-ok" : (ast === 5 ? "b-info" : (ast >= 1 ? "b-ember" : "b-info"));
+    const ab = document.getElementById("autoStageBadge");
+    if (ab) { ab.className = "tag " + autoCls; ab.textContent = autoLong[ast] || stNames[st] || "--"; }
+    const wb = document.getElementById("waveAutoBadge");
+    if (wb) { wb.className = "tag " + autoCls; wb.textContent = autoLong[ast] || "--"; }
+    const setTS = (id, cls, val) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.className = "step-pill" + (cls ? " " + cls : "");
+      const vEl = document.getElementById(id + "Val");
+      if (vEl && val !== undefined) vEl.textContent = val;
+    };
+    const runId = Number(C?.run_id ?? 0);
+    const curTemp = Number(L.temp_c || 0);
+    const curTarget = Number(L.target_temp_c || 0);
+    const pwmPct = Math.round(Math.max(0, Math.min(100, Number(L.heater_out || 0) / 10)));
+    const tr = state.thermalTracker;
+    if (tr.runId !== runId || (ast === 5 && tr.lastAst !== 5 && tr.lastAst !== -1)) {
+      tr.runId = runId; tr.coldHoldStartMs = null; tr.coldStartC = null; tr.soakStartMs = null; tr.coolStartC = null;
+    }
+    if (ast === 5) {
+      if (tr.coldHoldStartMs === null) tr.coldHoldStartMs = Date.now();
+      if (curTemp > 5) tr.coldStartC = curTemp;
+    }
+    if (ast === 1 && tr.coldStartC === null && curTemp > 5) tr.coldStartC = curTemp;
+    if (ast === 2 && tr.soakStartMs === null) tr.soakStartMs = Date.now();
+    if (ast === 3 && tr.coolStartC === null && curTemp > 10) tr.coolStartC = curTemp;
+    tr.lastAst = ast;
+
+    const fmtEta = (sec) => {
+      const s = Math.max(0, Math.round(sec));
+      if (s < 60) return `剩余 ~${s}s`;
+      return `剩余 ~${Math.floor(s / 60)}分${String(s % 60).padStart(2, "0")}秒`;
+    };
+    let autoPct = pct;
+    let autoLabel = `手动扫温模式 · CCMRAM ${pct}% (${cnt}/1400)`;
+    let autoRight = `${pct}%`;
+    let barCls = "wf-prog-bar";
+    const coldHoldElapsedS = tr.coldHoldStartMs ? Math.min(20, (Date.now() - tr.coldHoldStartMs) / 1000) : 0;
+    const soakElapsedS = tr.soakStartMs ? Math.min(30, (Date.now() - tr.soakStartMs) / 1000) : 0;
+
+    if (ast === 0) {
+      setTS("tsColdHold", "", "--"); setTS("tsRampUp", "", "手动接管"); setTS("tsSoak", "", "--"); setTS("tsRampDown", "", "--");
+      setTS("tsAutoDone", st === 2 ? "done" : "", st === 2 ? "已冻结" : "待冻结");
+      if (st === 2) barCls += " ok";
+    } else {
+      const coldC = tr.coldStartC ?? Math.min(curTemp, 26);
+      const coolStart = tr.coolStartC ?? Math.max(curTemp, 52);
+      const coolFloor = Math.max(15, Math.min(coolStart - 10, coldC + 3));
+      const coolSpan = Math.max(10, coolStart - coolFloor);
+      const dropC = Math.max(0, coolStart - curTemp);
+      const estUpFrom = (t) => {
+        const lowD = Math.max(0, Math.min(42, 52) - Math.min(t, 42));
+        const hiD = Math.max(0, 52 - Math.max(t, 42));
+        return lowD / 0.08 + hiD / 0.14;
+      };
+      const estDnFrom = (t) => {
+        const hiD = Math.max(0, Math.max(t, 42) - 42);
+        const lowD = Math.max(0, Math.min(t, 42) - coolFloor);
+        return hiD / 0.12 + lowD / 0.08;
+      };
+
+      if (ast === 5) {
+        autoPct = Math.round((coldHoldElapsedS / 20) * 6);
+        const etaS = Math.max(0, 20 - coldHoldElapsedS) + estUpFrom(curTemp) + 30 + estDnFrom(52);
+        autoLabel = `1/5 加热前冷机基线静置 ${Math.round(coldHoldElapsedS)}/20 s（0% PWM · 记录起点 ${curTemp.toFixed(1)}°C）`;
+        autoRight = `${autoPct}% · ${fmtEta(etaS)}`;
+      } else if (ast === 1) {
+        const upSpan = Math.max(4, 52 - coldC);
+        const upFrac = Math.max(0, Math.min(1, (curTemp - coldC) / upSpan));
+        autoPct = Math.round(6 + upFrac * 38);
+        const etaS = estUpFrom(curTemp) + 30 + estDnFrom(52);
+        const zoneTag = curTemp <= 42 ? "低温工作区加密" : "高温段上探";
+        autoLabel = `2/5 ${zoneTag} ${curTemp.toFixed(1)} → 52.0°C（起点 ${coldC.toFixed(1)}°C · 期望 ${curTarget.toFixed(1)}°C · PWM ${pwmPct}%）`;
+        autoRight = `${autoPct}% · ${fmtEta(etaS)}`;
+      } else if (ast === 2) {
+        autoPct = Math.round(44 + (soakElapsedS / 30) * 6);
+        const etaS = Math.max(0, 30 - soakElapsedS) + estDnFrom(52);
+        autoLabel = `3/5 顶部 52°C 保温 ${Math.round(soakElapsedS)}/30 s（等待热平衡）`;
+        autoRight = `${autoPct}% · ${fmtEta(etaS)}`;
+      } else if (ast === 3) {
+        const dnFrac = Math.max(0, Math.min(1, dropC / coolSpan));
+        autoPct = Math.round(50 + dnFrac * 46);
+        const etaS = estDnFrom(curTemp);
+        autoLabel = `4/5 慢降温回低温区 ${curTemp.toFixed(1)} ↘ ${coolFloor.toFixed(1)}°C（已降 ${dropC.toFixed(1)}/${coolSpan.toFixed(0)}°C · PWM ${pwmPct}%）`;
+        autoRight = `${autoPct}% · ${fmtEta(etaS)}`;
+        barCls += " cooling";
+      } else {
+        autoPct = state.autoPullInFlight ? 98 : 100;
+        autoLabel = state.autoPullInFlight ? "5/5 正在自动无线拉取并拟合低温工作区曲线..." : "5/5 自动扫温已完成（已冻结并恢复 40°C 恒温）";
+        autoRight = `${autoPct}% · 完成`;
+        barCls += " ok";
+      }
+
+      const stageOrd = { 5: 1, 1: 2, 2: 3, 3: 4, 4: 5 }[ast] || 0;
+      setTS("tsColdHold", stageOrd === 1 ? "active" : (stageOrd > 1 ? "done" : ""), stageOrd === 1 ? `${Math.round(coldHoldElapsedS)}/20 s` : `${coldC.toFixed(1)}°C`);
+      setTS("tsRampUp", stageOrd === 2 ? "active" : (stageOrd > 2 ? "done" : ""), stageOrd === 2 ? `${curTemp.toFixed(1)}→${curTarget.toFixed(1)}°C` : (stageOrd > 2 ? "完成" : "+0.08/0.14"));
+      setTS("tsSoak", stageOrd === 3 ? "active" : (stageOrd > 3 ? "done" : ""), stageOrd === 3 ? `${Math.round(soakElapsedS)}/30 s` : (stageOrd > 3 ? "完成" : "30 s"));
+      setTS("tsRampDown", stageOrd === 4 ? "active" : (stageOrd > 4 ? "done" : ""), stageOrd === 4 ? `↘${coolFloor.toFixed(0)}°C` : (stageOrd > 4 ? "完成" : `至 ${coolFloor.toFixed(0)}°C`));
+      setTS("tsAutoDone", stageOrd === 5 || st === 2 ? "done" : "", state.autoPullInFlight ? "自动拟合中..." : (stageOrd === 5 || st === 2 ? "已恢复 40°C" : "待完成"));
+    }
+
+    const tBar = document.getElementById("thermalAutoBar");
+    if (tBar) { tBar.style.width = `${Math.max(0, Math.min(100, autoPct))}%`; tBar.className = barCls; }
+    const tLbl = document.getElementById("thermalAutoLabel");
+    if (tLbl) tLbl.textContent = autoLabel;
+    const tPct = document.getElementById("thermalAutoPct");
+    if (tPct) tPct.textContent = autoRight;
+    document.getElementById("kpiState").innerHTML = `<span style="color:${st === 1 ? "var(--ember-hi)" : (st === 2 ? "var(--ok)" : "var(--muted)")};font-weight:600">${autoLong[ast] || stNames[st] || st}</span>`;
+
+    // 追加实时流波形点（用于扫温过程中实时绘制时序曲线、PID 斜坡目标与散点）
+    const tick = Number(L.tick_ms || 0);
+    const ls = state.liveSeries;
+    if (ls.runId !== runId || (tick > 0 && ls.lastTick > 0 && tick < ls.lastTick)) {
+      ls.runId = runId; ls.t0Tick = null; ls.lastTick = -1;
+      ls.t_s = []; ls.gyr_x = []; ls.gyr_y = []; ls.gyr_z = [];
+      ls.temp = []; ls.target = []; ls.heater_pct = []; ls.cool = [];
+    }
+    if ((tick !== ls.lastTick || ls.t_s.length === 0) && Number.isFinite(curTemp)) {
+      if (ls.t0Tick === null) ls.t0Tick = tick;
+      ls.lastTick = tick;
+      const tSec = ls.t_s.length === 0 ? 0 : Math.max(ls.t_s[ls.t_s.length - 1] + 0.1, (tick - ls.t0Tick) / 1000);
+      const isCoolPt = ast !== 5 && (((Number(L.flags || 0) & 32) !== 0) || ast === 3 || curTarget === 0);
+      ls.t_s.push(tSec);
+      ls.gyr_x.push(Number(L.gyr_mean_x || 0));
+      ls.gyr_y.push(Number(L.gyr_mean_y || 0));
+      ls.gyr_z.push(Number(L.gyr_mean_z || 0));
+      ls.temp.push(curTemp);
+      ls.target.push(curTarget > 0 ? curTarget : curTemp);
+      ls.heater_pct.push(Math.max(0, Math.min(100, Number(L.heater_out || 0) / 10)));
+      ls.cool.push(isCoolPt);
+      if (ls.t_s.length > 1600) {
+        ["t_s", "gyr_x", "gyr_y", "gyr_z", "temp", "target", "heater_pct", "cool"].forEach(k => ls[k].shift());
+      }
+    }
+    if (getActiveSeries().isLive) {
+      drawSeries();
+      drawScatter();
+    }
     const bar = document.getElementById("recProgress");
     bar.style.width = `${pct}%`; bar.classList.toggle("ok", st === 2 && cnt > 0);
     document.getElementById("gaugeLabel").textContent = `CCMRAM · #${C?.run_id ?? 0}`;
@@ -1064,6 +1284,17 @@ function renderLive() {
     document.getElementById("btnPull")?.classList.toggle("btn-pulse", st === 2 && cnt > 0);
     document.getElementById("btnCmdStop")?.classList.toggle("btn-danger", st === 1);
     document.getElementById("liveSub").textContent = `跳变沿 ${L.temp_edge_count || 0} · acc偏差 ${(Number(L.acc_dev_cmps2 || 0) / 100).toFixed(2)} m/s²`;
+
+    if (st === 1) {
+      state.sawThermalRecording = true;
+    } else if (st === 2 && cnt >= 20) {
+      const runKey = `${C?.run_id ?? 0}:${cnt}`;
+      const autoOn = Boolean(document.getElementById("chkAutoFit")?.checked);
+      if (autoOn && !state.autoPullInFlight && runKey !== state.autoPulledKey
+          && (state.sawThermalRecording || state.runs.length === 0)) {
+        triggerAutoPullAndFit(runKey);
+      }
+    }
   } else if (state.live?.hasCalib) {
     const B = state.live.calib;
     document.getElementById("kpiTemp").innerHTML = `${Number(B.temp_c || 0).toFixed(2)}<span class="wunit">°C</span>`;
@@ -1174,8 +1405,79 @@ async function sendCmd(cmd) {
   const names = { 1: "重录 (START)", 2: "冻结 (STOP)", 3: "退出 (EXIT)" };
   try {
     const r = await writeVarsWithConfirm({ "imu_thermal_id_ctrl.cmd": cmd }, names[cmd] || `cmd=${cmd}`);
-    if (r) { setToast("liveToast", `已下发 ${names[cmd] || cmd}`, "ok"); setTimeout(pollLive, 250); }
+    if (r) {
+      if (cmd === 1) {
+        resetLocalTraces();
+        state.autoPulledKey = "";
+        try { sessionStorage.removeItem("thermal_auto_pulled_key"); } catch (_) {}
+        await api("/api/clear", { method: "POST", body: JSON.stringify({ delete_files: false, actor: "UI" }) }).catch(() => {});
+        setWaveSource("auto");
+      }
+      setToast("liveToast", `已下发 ${names[cmd] || cmd}`, "ok");
+      setTimeout(pollLive, 250);
+    }
   } catch (e) { setToast("liveToast", e.message, "err"); }
+}
+function resetLocalTraces() {
+  state.calibHistory = [];
+  state.liveSeries = { runId: -1, t0Tick: null, lastTick: -1, t_s: [], gyr_x: [], gyr_y: [], gyr_z: [], temp: [], target: [], heater_pct: [], cool: [] };
+  state.thermalTracker = { runId: -1, coldHoldStartMs: null, coldStartC: null, soakStartMs: null, coolStartC: null, lastAst: -1 };
+  state.sawThermalRecording = false;
+  state.scope.viewMin = null; state.scope.viewMax = null;
+  state.scope.yViewMin = null; state.scope.yViewMax = null;
+  state.scope.hoverIdx = -1;
+}
+function clearFitUI() {
+  state.fit = null;
+  ["outKx", "outKy", "outKz"].forEach(id => { const el = document.getElementById(id); if (el) { el.textContent = "--"; el.style.color = ""; } });
+  const mb = document.getElementById("macroBox");
+  if (mb) mb.innerHTML = '<span class="tok-cmt">// 已清空，等待新一轮扫温拟合</span>';
+  const ts = document.getElementById("tempSummary");
+  if (ts) ts.textContent = "温跨 --";
+  const cbi = document.getElementById("coldBaselineInfo");
+  if (cbi) cbi.textContent = "冷机起点基线：待拟合";
+  const cb = document.getElementById("ciSummaryBadge");
+  if (cb) { cb.textContent = "--"; cb.className = "tag"; }
+  const sb = document.getElementById("scatterBadge");
+  if (sb) { sb.textContent = "--"; sb.className = "tag"; }
+  const gb = document.getElementById("gradBadge");
+  if (gb) { gb.textContent = "--"; gb.className = "tag"; }
+  const hd = document.getElementById("hystDetail");
+  if (hd) hd.textContent = "--";
+  const gd = document.getElementById("gradDetail");
+  if (gd) gd.textContent = "--";
+  const tb = document.querySelector("#metricsTable tbody");
+  if (tb) tb.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--dim);padding:12px">待拟合</td></tr>';
+  setStage("st5", "idle", "--");
+  setStage("st6", "idle", "--");
+  drawAll();
+}
+function openClearModal() {
+  if (IS_STATIC) return;
+  const el = document.getElementById("clearBinCount");
+  if (el) el.textContent = String(state.runs.length);
+  document.getElementById("clearModal").style.display = "flex";
+}
+function closeClearModal() {
+  const m = document.getElementById("clearModal");
+  if (m) m.style.display = "none";
+}
+async function executeClear(deleteFiles) {
+  closeClearModal();
+  try {
+    const res = await api("/api/clear", { method: "POST", body: JSON.stringify({ delete_files: Boolean(deleteFiles), actor: "UI" }) });
+    resetLocalTraces();
+    if (deleteFiles) {
+      state.enabled = {};
+      state.autoPulledKey = "";
+      try { sessionStorage.removeItem("thermal_auto_pulled_key"); } catch (_) {}
+    }
+    clearFitUI();
+    await syncFromServer(true);
+    const msg = deleteFiles ? `已彻底清理 ${res.deletedBins || 0} 个历史录包并重置画面` : "已清空当前画布与轨迹残留（磁盘录包保留）";
+    setToast("liveToast", msg, "ok");
+    setStatusBar(msg);
+  } catch (e) { setToast("liveToast", "清理失败: " + e.message, "err"); }
 }
 async function addEmberWatches() {
   if (IS_STATIC) return;
@@ -1184,13 +1486,39 @@ async function addEmberWatches() {
     setToast("liveToast", "已挂载 5 路温漂变量至 EmberProbe", "ok");
   } catch (e) { setToast("liveToast", "挂载失败: " + e.message, "err"); }
 }
-async function pullLog() {
-  const tag = (document.getElementById("inpTag").value || "sweep").trim();
+async function triggerAutoPullAndFit(runKey) {
+  if (IS_STATIC || state.autoPullInFlight) return;
+  state.autoPullInFlight = true;
+  state.autoPulledKey = runKey;
+  try { sessionStorage.setItem("thermal_auto_pulled_key", runKey); } catch (_) {}
+  setStatusBar("检测到自动扫温完成 (DONE)，正在全自动无线拉取并拟合温漂曲线...");
+  const ok = await pullLog("auto_sweep", true);
+  if (ok) {
+    state.sawThermalRecording = false;
+    setStatusBar("全自动温漂拉取与曲线拟合完成");
+  } else {
+    state.autoPulledKey = "";
+    try { sessionStorage.removeItem("thermal_auto_pulled_key"); } catch (_) {}
+  }
+  state.autoPullInFlight = false;
+}
+
+async function pullLog(tagOverride = null, isAuto = false) {
+  const tag = (tagOverride || document.getElementById("inpTag").value || "sweep").trim();
   const btn = document.getElementById("btnPull");
   const wrap = document.getElementById("pullProgWrap"), bar = document.getElementById("pullProgBar");
   btn.disabled = true; wrap.classList.remove("hidden"); bar.style.width = "6%";
   try {
-    const start = await api("/api/pull", { method: "POST", body: JSON.stringify({ tag, auto_fit: true }) });
+    const fitMaxV = document.getElementById("optFitMaxTemp")?.value ?? "42";
+    const start = await api("/api/pull", {
+      method: "POST",
+      body: JSON.stringify({
+        tag,
+        auto_fit: true,
+        fit_temp_max: fitMaxV === "" ? null : Number(fitMaxV),
+        actor: isAuto ? "AUTO" : "UI"
+      })
+    });
     while (true) {
       await new Promise(r => setTimeout(r, 380));
       const st = await api(`/api/pull/${start.jobId}`);
@@ -1202,11 +1530,11 @@ async function pullLog() {
         bar.style.width = "100%";
         await syncFromServer(true);
         if (!st.fitted && state.runs.length) await runFit();
-        setToast("liveToast", `已入库: ${st.file || tag}`, "ok");
-        break;
+        setToast("liveToast", `${isAuto ? "全自动入库并拟合" : "已入库"}: ${st.file || tag}`, "ok");
+        return true;
       }
     }
-  } catch (e) { setToast("liveToast", "拉取失败: " + e.message, "err"); }
+  } catch (e) { setToast("liveToast", "拉取失败: " + e.message, "err"); return false; }
   finally { btn.disabled = false; setTimeout(() => wrap.classList.add("hidden"), 900); }
 }
 
@@ -1254,12 +1582,22 @@ async function runFit() {
   const files = state.runs.filter(r => !r.error && state.enabled[r.name] !== false).map(r => r.name);
   if (!files.length) { setToast("fitToast", "至少勾选 1 个有效录包", "warn"); return; }
   const refV = document.getElementById("optRefTemp").value.trim();
-  const payload = { files, align: document.getElementById("optAlign").value, ref_temp: refV === "" ? null : Number(refV), actor: "UI" };
+  const fitMaxV = document.getElementById("optFitMaxTemp")?.value ?? "42";
+  const payload = {
+    files,
+    align: document.getElementById("optAlign").value,
+    ref_temp: refV === "" ? null : Number(refV),
+    fit_temp_max: fitMaxV === "" ? null : Number(fitMaxV),
+    actor: "UI"
+  };
   try {
     setToast("fitToast", "辨识中...", "info");
     state.fit = await api("/api/fit", { method: "POST", body: JSON.stringify(payload) });
     clearOptionsDirty(); resetZoom(); renderFit();
-    setToast("fitToast", `完成 · 温跨 ${state.fit.temp_span_c.toFixed(1)}°C`, "ok");
+    const bandTag = state.fit.fit_temp_max_c !== null && state.fit.fit_temp_max_c !== undefined
+      ? `≤${Number(state.fit.fit_temp_max_c).toFixed(0)}°C` : "全温区";
+    const warnMsg = state.fit.fit_band_fallback || state.fit.cold_baseline?.warm_warning || "";
+    setToast("fitToast", warnMsg || `完成 (${bandTag}) · 拟合温跨 ${state.fit.temp_span_c.toFixed(1)}°C`, warnMsg ? "warn" : "ok");
   } catch (e) { setToast("fitToast", "拟合失败: " + e.message, "err"); }
 }
 function renderActivity() {
@@ -1286,7 +1624,7 @@ async function syncFromServer(force = false) {
       state.runs = st.runs || [];
       state.events = st.events || [];
       renderRuns(); renderActivity();
-      if (st.fit) { state.fit = st.fit; renderFit(); } else drawAll();
+      if (st.fit) { state.fit = st.fit; renderFit(); } else clearFitUI();
     }
   } catch (e) {
     if (e?.isNetworkError) {
@@ -1330,20 +1668,41 @@ function renderFit() {
   };
   setK("outKx", ax.X); setK("outKy", ax.Y); setK("outKz", ax.Z);
   document.getElementById("macroBox").innerHTML = highlightMacros(F.macros);
-  document.getElementById("tempSummary").textContent = `${F.temp_min_c.toFixed(1)}~${F.temp_max_c.toFixed(1)}°C (ΔT ${F.temp_span_c.toFixed(1)}°C)`;
+  const fullMin = F.full_temp_min_c ?? F.temp_min_c;
+  const fullMax = F.full_temp_max_c ?? F.temp_max_c;
+  const bandTxt = (F.fit_temp_max_c !== null && F.fit_temp_max_c !== undefined)
+    ? ` · 拟合≤${Number(F.fit_temp_max_c).toFixed(0)}°C (${F.temp_min_c.toFixed(1)}~${F.temp_max_c.toFixed(1)}°C)`
+    : "";
+  document.getElementById("tempSummary").textContent = `全段 ${fullMin.toFixed(1)}~${fullMax.toFixed(1)}°C${bandTxt}`;
+  const cb = F.cold_baseline;
+  const cbi = document.getElementById("coldBaselineInfo");
+  if (cbi) {
+    if (cb) {
+      const srcTag = cb.tagged ? "0%PWM静置" : "首段推断";
+      cbi.textContent = `冷机起点 ${Number(cb.temp_c).toFixed(2)}°C (${srcTag} ${cb.n_windows}窗, ΔT=${Number(cb.delta_from_ref_c).toFixed(1)}°C)${cb.warm_warning ? " · ⚠偏暖" : ""}`;
+      cbi.style.color = cb.warm_warning ? "var(--warn)" : "var(--muted)";
+    } else {
+      cbi.textContent = "冷机起点基线：--";
+      cbi.style.color = "var(--muted)";
+    }
+  }
 
   const passN = F.axes.filter(a => a.recommend_write).length;
   const ciBadge = document.getElementById("ciSummaryBadge");
-  ciBadge.textContent = passN > 0 ? `${passN}/3 轴通过门控` : "全轴保持 0.0f";
+  const fitBandLabel = (F.fit_temp_max_c !== null && F.fit_temp_max_c !== undefined)
+    ? `≤${Number(F.fit_temp_max_c).toFixed(0)}°C · ` : "";
+  ciBadge.textContent = fitBandLabel + (passN > 0 ? `${passN}/3 轴通过门控` : "全轴保持 0.0f");
   ciBadge.className = "tag " + (passN > 0 ? "b-ok" : "b-warn");
 
   document.querySelector("#metricsTable tbody").innerHTML = F.axes.map(a => {
     const col = a.recommend_write ? "var(--ok)" : "var(--warn)";
     const ciTxt = (a.ci95_lo !== null && a.ci95_hi !== null) ? `[${a.ci95_lo.toExponential(1)}, ${a.ci95_hi.toExponential(1)}]` : "n/a";
+    const fullCmp = (F.fit_temp_max_c !== null && F.fit_temp_max_c !== undefined && a.k_t_full !== null && a.k_t_full !== undefined)
+      ? `<div style="font-size:9.5px;color:var(--dim)">全段 ${a.k_t_full >= 0 ? "+" : ""}${a.k_t_full.toExponential(1)}</div>` : "";
     return `<tr>
       <td style="font-weight:600;color:${col}">${a.axis}</td>
       <td>${a.b0_at_ref >= 0 ? "+" : ""}${a.b0_at_ref.toFixed(5)}</td>
-      <td style="color:${col};font-weight:600">${a.k_t >= 0 ? "+" : ""}${a.k_t.toExponential(2)}</td>
+      <td style="color:${col};font-weight:600">${a.k_t >= 0 ? "+" : ""}${a.k_t.toExponential(2)}${fullCmp}</td>
       <td>${ciTxt}</td>
       <td>${a.n_eff}</td>
       <td>${a.rmse_raw.toExponential(1)}→${a.rmse_linear.toExponential(1)}</td>
@@ -1411,33 +1770,74 @@ function drawGrid(ctx, pad, w, h, xMin, xMax, yMin, yMax, xUnit, yUnit, yTicks =
   return { sx, sy, pw, ph };
 }
 
+function setWaveSource(src) {
+  state.waveSource = src;
+  document.querySelectorAll("[data-wsrc]").forEach(b => b.classList.toggle("active", b.dataset.wsrc === src));
+  state.scope.viewMin = null; state.scope.viewMax = null;
+  state.scope.hoverIdx = -1;
+  drawSeries();
+  drawScatter();
+}
+
+function getActiveSeries() {
+  const hasFit = Boolean(state.fit?.series?.t_s?.length);
+  const hasLive = Boolean(state.liveSeries.t_s.length);
+  const isRec = Number(state.live?.live?.state ?? state.live?.ctrl?.state ?? 0) === 1;
+  if (state.waveSource === "live") {
+    return hasLive ? { series: state.liveSeries, isLive: true } : { series: null, isLive: true };
+  }
+  if (state.waveSource === "fit") {
+    return hasFit ? { series: state.fit.series, isLive: false } : { series: null, isLive: false };
+  }
+  // auto 模式：扫温录制期间优先实时流，录制完成并有拟合结果后自动切回完整拟合曲线
+  if (isRec && hasLive) return { series: state.liveSeries, isLive: true };
+  if (hasFit) return { series: state.fit.series, isLive: false };
+  if (hasLive) return { series: state.liveSeries, isLive: true };
+  return { series: null, isLive: false };
+}
+
 function updateHud(idx, cursorPx, canvasW) {
-  const F = state.fit, hud = document.getElementById("scopeHud");
-  if (!F || idx < 0 || !F.series || idx >= F.series.t_s.length) {
+  const { series: S, isLive } = getActiveSeries();
+  const hud = document.getElementById("scopeHud");
+  if (!S || !S.t_s.length) {
     document.getElementById("cursorTimeBadge").textContent = "t=--";
     ["cvValX", "cvValY", "cvValZ", "cvValT", "cvValPwm"].forEach(id => document.getElementById(id).textContent = "--");
     if (hud) hud.style.display = "none";
     return;
   }
-  const S = F.series;
+  const showIdx = (idx >= 0 && idx < S.t_s.length) ? idx : (isLive ? S.t_s.length - 1 : -1);
+  if (showIdx < 0) {
+    document.getElementById("cursorTimeBadge").textContent = "t=--";
+    ["cvValX", "cvValY", "cvValZ", "cvValT", "cvValPwm"].forEach(id => document.getElementById(id).textContent = "--");
+    if (hud) hud.style.display = "none";
+    return;
+  }
   const tb = document.getElementById("cursorTimeBadge");
-  tb.textContent = `${state.scope.frozen ? "❄ " : ""}t=${S.t_s[idx].toFixed(1)}s`;
-  tb.className = "tag " + (state.scope.frozen ? "b-ember" : "b-ok");
-  document.getElementById("cvValX").textContent = S.gyr_x[idx].toFixed(4);
-  document.getElementById("cvValY").textContent = S.gyr_y[idx].toFixed(4);
-  document.getElementById("cvValZ").textContent = S.gyr_z[idx].toFixed(4);
-  document.getElementById("cvValT").textContent = S.temp[idx].toFixed(2) + "°C";
-  document.getElementById("cvValPwm").textContent = S.heater_pct[idx].toFixed(0) + "%";
-  if (hud && cursorPx !== null) {
-    hud.innerHTML = `<div class="hud-hd"><span>t = ${S.t_s[idx].toFixed(1)}s</span><span style="color:${S.cool[idx] ? "var(--info)" : "var(--ok)"}">${S.cool[idx] ? "COOL" : "HEAT"}</span></div>` +
-      `<div class="hud-row"><span class="hud-k"><span class="hud-sw" style="background:${CH_COLORS.temp}"></span>T</span><span class="hud-v">${S.temp[idx].toFixed(2)} °C</span></div>` +
-      `<div class="hud-row"><span class="hud-k"><span class="hud-sw" style="background:${CH_COLORS.gx}"></span>X</span><span class="hud-v">${S.gyr_x[idx].toFixed(5)}</span></div>` +
-      `<div class="hud-row"><span class="hud-k"><span class="hud-sw" style="background:${CH_COLORS.gy}"></span>Y</span><span class="hud-v">${S.gyr_y[idx].toFixed(5)}</span></div>` +
-      `<div class="hud-row"><span class="hud-k"><span class="hud-sw" style="background:${CH_COLORS.gz}"></span>Z</span><span class="hud-v">${S.gyr_z[idx].toFixed(5)}</span></div>`;
+  tb.textContent = (idx < 0 && isLive)
+    ? `LIVE ${S.t_s[showIdx].toFixed(0)}s`
+    : `${state.scope.frozen ? "❄ " : ""}t=${S.t_s[showIdx].toFixed(1)}s`;
+  tb.className = "tag " + ((idx < 0 && isLive) ? "b-ember" : (state.scope.frozen ? "b-ember" : "b-ok"));
+  document.getElementById("cvValX").textContent = S.gyr_x[showIdx].toFixed(4);
+  document.getElementById("cvValY").textContent = S.gyr_y[showIdx].toFixed(4);
+  document.getElementById("cvValZ").textContent = S.gyr_z[showIdx].toFixed(4);
+  document.getElementById("cvValT").textContent = S.temp[showIdx].toFixed(2) + "°C";
+  document.getElementById("cvValPwm").textContent = S.heater_pct[showIdx].toFixed(0) + "%";
+  if (hud && cursorPx !== null && idx >= 0) {
+    const tgtRow = isLive && S.target?.length
+      ? `<div class="hud-row"><span class="hud-k"><span class="hud-sw" style="background:var(--ok)"></span>T_ref</span><span class="hud-v">${S.target[showIdx].toFixed(2)} °C</span></div>`
+      : "";
+    hud.innerHTML = `<div class="hud-hd"><span>${isLive ? "LIVE " : ""}t = ${S.t_s[showIdx].toFixed(1)}s</span><span style="color:${S.cool[showIdx] ? "var(--info)" : "var(--ok)"}">${S.cool[showIdx] ? "COOL" : "HEAT"}</span></div>` +
+      `<div class="hud-row"><span class="hud-k"><span class="hud-sw" style="background:${CH_COLORS.temp}"></span>T</span><span class="hud-v">${S.temp[showIdx].toFixed(2)} °C</span></div>` +
+      tgtRow +
+      `<div class="hud-row"><span class="hud-k"><span class="hud-sw" style="background:${CH_COLORS.gx}"></span>X</span><span class="hud-v">${S.gyr_x[showIdx].toFixed(5)}</span></div>` +
+      `<div class="hud-row"><span class="hud-k"><span class="hud-sw" style="background:${CH_COLORS.gy}"></span>Y</span><span class="hud-v">${S.gyr_y[showIdx].toFixed(5)}</span></div>` +
+      `<div class="hud-row"><span class="hud-k"><span class="hud-sw" style="background:${CH_COLORS.gz}"></span>Z</span><span class="hud-v">${S.gyr_z[showIdx].toFixed(5)}</span></div>`;
     hud.classList.toggle("frozen", state.scope.frozen);
     hud.style.display = "block";
     const hw = hud.offsetWidth || 138;
     hud.style.left = Math.max(8, (cursorPx + 14 + hw > canvasW - 10) ? (cursorPx - hw - 12) : (cursorPx + 12)) + "px";
+  } else if (hud) {
+    hud.style.display = "none";
   }
 }
 
@@ -1446,17 +1846,21 @@ function drawSeries() {
   const gH = state.layout.solo === "wave" ? Math.max(state.layout.heights.wave, window.innerHeight - (state.layout.showTemp ? 300 : 185)) : state.layout.heights.wave;
   const G = prepCanvas("cvGyr", gH);
   const T = state.layout.showTemp ? prepCanvas("cvTemp", state.layout.heights.temp) : null;
-  const F = state.fit;
-  if (!F || !F.series || !F.series.t_s.length) {
-    drawEmptyState(G.ctx, G.w, G.h, "NO SIGNAL", "拉取或放入温漂 .bin 至 thermal_id_logs/");
+  const { series: S, isLive } = getActiveSeries();
+  if (!S || !S.t_s.length) {
+    drawEmptyState(G.ctx, G.w, G.h, "NO SIGNAL", isLive ? "等待板端实时遥测点..." : "拉取或放入温漂 .bin 至 thermal_id_logs/");
     if (T) drawEmptyState(T.ctx, T.w, T.h, "NO TEMPERATURE", "");
     updateHud(-1, null, G.w);
     return;
   }
-  const S = F.series;
-  const fullMin = S.t_s[0], fullMax = Math.max(S.t_s[S.t_s.length - 1], fullMin + 1);
+  const fullMin = S.t_s[0], fullMax = Math.max(S.t_s[S.t_s.length - 1], fullMin + 5);
   state.scope.tMin = fullMin; state.scope.tMax = fullMax; state.scope.width = G.w; state.scope.height = G.h;
   const tMin = state.scope.viewMin ?? fullMin, tMax = state.scope.viewMax ?? fullMax;
+
+  if (isLive) {
+    const tMn = Math.min(...S.temp), tMx = Math.max(...S.temp);
+    document.getElementById("tempSummary").textContent = `实时 ${tMn.toFixed(1)}~${tMx.toFixed(1)}°C (ΔT ${(tMx - tMn).toFixed(1)}°C) · ${S.t_s.length}点`;
+  }
 
   const yPool = [];
   for (let i = 0; i < S.t_s.length; i++) {
@@ -1492,6 +1896,11 @@ function drawSeries() {
       if (!pen) { G.ctx.moveTo(x, y); pen = true; } else G.ctx.lineTo(x, y);
     }
     G.ctx.stroke();
+    if (isLive && S.t_s.length) {
+      const li = S.t_s.length - 1;
+      G.ctx.fillStyle = col;
+      G.ctx.beginPath(); G.ctx.arc(g.sx(S.t_s[li]), g.sy(arr[li]), 2.6, 0, Math.PI * 2); G.ctx.fill();
+    }
   };
   if (state.channels.gx) plot(S.gyr_x, CH_COLORS.gx, 1.2);
   if (state.channels.gy) plot(S.gyr_y, CH_COLORS.gy, 1.2);
@@ -1508,7 +1917,8 @@ function drawSeries() {
 
   if (T) {
     const tPad = { l: 64, r: 12, t: 8, b: 18 };
-    const tLo = Math.min(...S.temp) - 1, tHi = Math.max(...S.temp) + 1;
+    const tVals = isLive && S.target?.length ? S.temp.concat(S.target) : S.temp;
+    const tLo = Math.min(...tVals) - 1, tHi = Math.max(...tVals) + 1;
     const tg = drawGrid(T.ctx, tPad, T.w, T.h, tMin, tMax, tLo, tHi, "s", "°C", 2, 6, 1);
     T.ctx.save(); T.ctx.beginPath(); T.ctx.rect(tPad.l, tPad.t, tg.pw, tg.ph); T.ctx.clip();
     // 加热 PWM 归一化背景曲线
@@ -1518,10 +1928,21 @@ function drawSeries() {
       if (i === 0) T.ctx.moveTo(tg.sx(tv), y); else T.ctx.lineTo(tg.sx(tv), y);
     });
     T.ctx.stroke();
+    // 实时 PID 斜坡期望虚线
+    if (isLive && S.target?.length) {
+      T.ctx.strokeStyle = "rgba(78, 201, 176, 0.85)"; T.ctx.lineWidth = 1.25; T.ctx.setLineDash([4, 3]); T.ctx.beginPath();
+      S.t_s.forEach((tv, i) => { if (i === 0) T.ctx.moveTo(tg.sx(tv), tg.sy(S.target[i])); else T.ctx.lineTo(tg.sx(tv), tg.sy(S.target[i])); });
+      T.ctx.stroke(); T.ctx.setLineDash([]);
+    }
     // 温度主线
     T.ctx.strokeStyle = CH_COLORS.temp; T.ctx.lineWidth = 1.75; T.ctx.beginPath();
     S.t_s.forEach((tv, i) => { if (i === 0) T.ctx.moveTo(tg.sx(tv), tg.sy(S.temp[i])); else T.ctx.lineTo(tg.sx(tv), tg.sy(S.temp[i])); });
     T.ctx.stroke();
+    if (isLive && S.t_s.length) {
+      const li = S.t_s.length - 1;
+      T.ctx.fillStyle = CH_COLORS.temp;
+      T.ctx.beginPath(); T.ctx.arc(tg.sx(S.t_s[li]), tg.sy(S.temp[li]), 2.8, 0, Math.PI * 2); T.ctx.fill();
+    }
     if (cursorPx !== null) {
       T.ctx.strokeStyle = state.scope.frozen ? "rgba(224,122,47,0.85)" : "rgba(236,236,236,0.42)";
       T.ctx.beginPath(); T.ctx.moveTo(cursorPx, tPad.t); T.ctx.lineTo(cursorPx, tPad.t + tg.ph); T.ctx.stroke();
@@ -1534,34 +1955,73 @@ function drawSeries() {
 function drawScatter() {
   if (document.getElementById("panelScatter").classList.contains("hidden")) return;
   const C = prepCanvas("cvScatter", state.layout.heights.scatter);
-  const F = state.fit;
-  if (!F || !F.series?.temp?.length) { drawEmptyState(C.ctx, C.w, C.h, "NO SCATTER", ""); return; }
-  const axIdx = { X: 0, Y: 1, Z: 2 }[state.scatterAxis];
-  const ax = F.axes[axIdx];
-  const arr = F.series[{ X: "gyr_x", Y: "gyr_y", Z: "gyr_z" }[state.scatterAxis]];
-  const T = F.series.temp, cool = F.series.cool;
+  const { series: S, isLive } = getActiveSeries();
+  if (!S || !S.temp?.length) { drawEmptyState(C.ctx, C.w, C.h, "NO SCATTER", ""); return; }
+  const arrKey = { X: "gyr_x", Y: "gyr_y", Z: "gyr_z" }[state.scatterAxis];
+  const arr = S[arrKey];
+  const T = S.temp, cool = S.cool;
   const t0 = Math.min(...T) - 0.5, t1 = Math.max(...T) + 0.5;
   const yLo = Math.min(...arr), yHi = Math.max(...arr), ym = Math.max(1e-4, (yHi - yLo) * 0.14);
   const pad = { l: 64, r: 12, t: 16, b: 20 };
   const g = drawGrid(C.ctx, pad, C.w, C.h, t0, t1, yLo - ym, yHi + ym, "°C", "", 4, 5, 4);
 
+  const inBand = !isLive ? S.in_fit_band : null;
+  const coldFlags = !isLive ? S.cold_baseline : null;
   for (let i = 0; i < T.length; i++) {
-    C.ctx.fillStyle = cool[i] ? CH_COLORS.cool : CH_COLORS.heat;
-    C.ctx.globalAlpha = 0.7;
-    C.ctx.beginPath(); C.ctx.arc(g.sx(T[i]), g.sy(arr[i]), 2.1, 0, Math.PI * 2); C.ctx.fill();
+    const active = !inBand || !!inBand[i];
+    C.ctx.fillStyle = (coldFlags && coldFlags[i]) ? "#ececec" : (cool[i] ? CH_COLORS.cool : CH_COLORS.heat);
+    C.ctx.globalAlpha = active ? 0.78 : 0.20;
+    C.ctx.beginPath(); C.ctx.arc(g.sx(T[i]), g.sy(arr[i]), (coldFlags && coldFlags[i]) ? 2.6 : 2.1, 0, Math.PI * 2); C.ctx.fill();
   }
   C.ctx.globalAlpha = 1;
-  const x0 = Math.min(...T), x1 = Math.max(...T);
-  const ly0 = ax.b0_at_ref + ax.k_t * (x0 - F.ref_temp_c), ly1 = ax.b0_at_ref + ax.k_t * (x1 - F.ref_temp_c);
-  C.ctx.strokeStyle = CH_COLORS.temp; C.ctx.lineWidth = 1.8;
-  C.ctx.beginPath(); C.ctx.moveTo(g.sx(x0), g.sy(ly0)); C.ctx.lineTo(g.sx(x1), g.sy(ly1)); C.ctx.stroke();
-
   const b = document.getElementById("scatterBadge");
+  if (isLive) {
+    const li = T.length - 1;
+    C.ctx.strokeStyle = "#ffffff"; C.ctx.lineWidth = 1.4;
+    C.ctx.beginPath(); C.ctx.arc(g.sx(T[li]), g.sy(arr[li]), 4.2, 0, Math.PI * 2); C.ctx.stroke();
+    b.textContent = `LIVE · ${T.length}点`;
+    b.className = "tag b-ember";
+    document.getElementById("hystDetail").textContent = `实时 ΔT=${(Math.max(...T) - Math.min(...T)).toFixed(1)}°C（扫完自动拟合）`;
+    return;
+  }
+  const F = state.fit;
+  const axIdx = { X: 0, Y: 1, Z: 2 }[state.scatterAxis];
+  const ax = F.axes[axIdx];
+  const drawVMark = (tempV, col, lbl) => {
+    if (tempV === null || tempV === undefined || tempV < t0 || tempV > t1) return;
+    const vx = Math.round(g.sx(tempV)) + 0.5;
+    C.ctx.save();
+    C.ctx.strokeStyle = col; C.ctx.lineWidth = 1; C.ctx.setLineDash([3, 3]);
+    C.ctx.beginPath(); C.ctx.moveTo(vx, pad.t); C.ctx.lineTo(vx, pad.t + g.ph); C.ctx.stroke();
+    C.ctx.setLineDash([]);
+    C.ctx.fillStyle = col; C.ctx.font = "9.5px Consolas, monospace";
+    C.ctx.fillText(lbl, Math.min(C.w - pad.r - 36, vx + 3), pad.t + 10);
+    C.ctx.restore();
+  };
+  if (F.cold_baseline?.temp_c !== undefined) drawVMark(F.cold_baseline.temp_c, "rgba(236,236,236,0.55)", `T0=${F.cold_baseline.temp_c.toFixed(0)}°C`);
+  drawVMark(F.ref_temp_c, "rgba(78,201,176,0.55)", `${F.ref_temp_c.toFixed(0)}°C`);
+  if (F.fit_temp_max_c !== null && F.fit_temp_max_c !== undefined && Math.abs(F.fit_temp_max_c - F.ref_temp_c) > 0.5) {
+    drawVMark(F.fit_temp_max_c, "rgba(215,186,125,0.7)", `≤${F.fit_temp_max_c.toFixed(0)}°C`);
+  }
+
+  const x0 = F.temp_min_c, x1 = F.temp_max_c, xFullMax = Math.max(...T);
+  const ly0 = ax.b0_at_ref + ax.k_t * (x0 - F.ref_temp_c), ly1 = ax.b0_at_ref + ax.k_t * (x1 - F.ref_temp_c);
+  C.ctx.strokeStyle = CH_COLORS.temp; C.ctx.lineWidth = 1.9;
+  C.ctx.beginPath(); C.ctx.moveTo(g.sx(x0), g.sy(ly0)); C.ctx.lineTo(g.sx(x1), g.sy(ly1)); C.ctx.stroke();
+  if (xFullMax > x1 + 0.3) {
+    const lyExt = ax.b0_at_ref + ax.k_t * (xFullMax - F.ref_temp_c);
+    C.ctx.strokeStyle = "rgba(224,122,47,0.45)"; C.ctx.lineWidth = 1.2; C.ctx.setLineDash([4, 3]);
+    C.ctx.beginPath(); C.ctx.moveTo(g.sx(x1), g.sy(ly1)); C.ctx.lineTo(g.sx(xFullMax), g.sy(lyExt)); C.ctx.stroke();
+    C.ctx.setLineDash([]);
+  }
+
   b.textContent = `kT=${ax.k_t >= 0 ? "+" : ""}${ax.k_t.toExponential(2)}`;
   b.className = "tag " + (ax.recommend_write ? "b-ok" : "b-warn");
+  const fullNote = (F.fit_temp_max_c !== null && F.fit_temp_max_c !== undefined && ax.k_t_full !== null && ax.k_t_full !== undefined)
+    ? ` · 全段 ${ax.k_t_full.toExponential(1)}` : "";
   document.getElementById("hystDetail").textContent = (ax.k_t_heat !== null && ax.k_t_cool !== null)
-    ? `升 ${ax.k_t_heat.toExponential(1)} / 降 ${ax.k_t_cool.toExponential(1)} (${ax.hysteresis_ok ? "一致" : "回滞"})`
-    : "单向扫温";
+    ? `升 ${ax.k_t_heat.toExponential(1)} / 降 ${ax.k_t_cool.toExponential(1)} (${ax.hysteresis_ok ? "一致" : "回滞"})${fullNote}`
+    : `单向扫温${fullNote}`;
 }
 
 function drawGrad() {
@@ -1666,7 +2126,7 @@ function drawBias() {
 function drawAll() { drawBias(); drawSeries(); drawScatter(); drawGrad(); drawCi(); }
 
 function findNearestIdx(tGuess) {
-  const ts = state.fit?.series?.t_s;
+  const ts = getActiveSeries().series?.t_s;
   if (!ts || !ts.length) return -1;
   let best = 0, bestD = 1e9;
   for (let i = 0; i < ts.length; i++) { const d = Math.abs(ts[i] - tGuess); if (d < bestD) { bestD = d; best = i; } }
@@ -1711,7 +2171,7 @@ function bindScopeInteractions(canvasId) {
     return { t: t0 + fx * (t1 - t0), fx, fy, mx };
   };
   cv.addEventListener("wheel", (ev) => {
-    if (!state.fit?.series?.t_s?.length) return;
+    if (!getActiveSeries().series?.t_s?.length) return;
     ev.preventDefault();
     const sc = state.scope, p = posOf(ev), f = ev.deltaY < 0 ? 0.78 : 1.28;
     if (canvasId === "cvGyr" && (ev.shiftKey || p.mx < sc.pad.l)) {
@@ -1734,7 +2194,7 @@ function bindScopeInteractions(canvasId) {
     drawSeries();
   }, { passive: false });
   cv.addEventListener("mousedown", (ev) => {
-    if ((ev.button !== 0 && ev.button !== 1) || !state.fit?.series?.t_s?.length) return;
+    if ((ev.button !== 0 && ev.button !== 1) || !getActiveSeries().series?.t_s?.length) return;
     if (ev.button === 1) ev.preventDefault();
     const sc = state.scope;
     sc.dragging = true; sc.dragMode = ev.button === 1 ? "x" : "xy"; sc.dragMoved = false; sc.dragEl = cv;
@@ -1743,13 +2203,13 @@ function bindScopeInteractions(canvasId) {
     sc.dragStartYMin = sc.yViewMin ?? sc.yFullMin; sc.dragStartYMax = sc.yViewMax ?? sc.yFullMax;
   });
   cv.addEventListener("click", (ev) => {
-    if (!state.fit?.series?.t_s?.length || state.scope.dragMoved) return;
+    if (!getActiveSeries().series?.t_s?.length || state.scope.dragMoved) return;
     state.scope.hoverIdx = findNearestIdx(posOf(ev).t);
     toggleFreeze();
   });
-  cv.addEventListener("dblclick", () => { if (state.fit?.series?.t_s?.length) resetZoom(); });
+  cv.addEventListener("dblclick", () => { if (getActiveSeries().series?.t_s?.length) resetZoom(); });
   cv.addEventListener("mousemove", (ev) => {
-    if (!state.fit?.series?.t_s?.length || state.scope.dragging || state.scope.frozen) return;
+    if (!getActiveSeries().series?.t_s?.length || state.scope.dragging || state.scope.frozen) return;
     const idx = findNearestIdx(posOf(ev).t);
     if (idx !== state.scope.hoverIdx) { state.scope.hoverIdx = idx; drawSeries(); }
   });
@@ -1758,7 +2218,7 @@ function bindScopeInteractions(canvasId) {
 
 window.addEventListener("keydown", (ev) => {
   const tag = (ev.target?.tagName || "").toUpperCase();
-  if (ev.key === "Escape") { if (document.getElementById("confirmModal").style.display === "flex") closeConfirm(); else if (state.scope.frozen) toggleFreeze(false); return; }
+  if (ev.key === "Escape") { if (document.getElementById("clearModal")?.style.display === "flex") closeClearModal(); else if (document.getElementById("confirmModal").style.display === "flex") closeConfirm(); else if (state.scope.frozen) toggleFreeze(false); return; }
   if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
   if (ev.key === "1") applyPreset("all");
   else if (ev.key === "2") applyPreset("wave");
@@ -1768,7 +2228,7 @@ window.addEventListener("keydown", (ev) => {
   else if (ev.key === "b" || ev.key === "B") toggleInspector();
   else if (ev.key === "f" || ev.key === "F") toggleFitY();
   else if (ev.key === "r" || ev.key === "R") resetZoom();
-  else if (ev.key === " " && state.fit?.series?.t_s?.length) { ev.preventDefault(); toggleFreeze(); }
+  else if (ev.key === " " && getActiveSeries().series?.t_s?.length) { ev.preventDefault(); toggleFreeze(); }
 });
 let resizeTimer = null;
 window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(drawAll, 50); });
@@ -1792,7 +2252,7 @@ window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer
   } else {
     await syncFromServer(true);
     if (state.runs.length && !state.fit) await runFit();
-    pollLive();
+    togglePoll();
     state.syncTimer = setInterval(() => syncFromServer(false), 1200);
   }
 })();
@@ -1839,13 +2299,20 @@ class ThermalStudioContext:
         runs = [tid.load_thermal_dump(self.log_dir / n) for n in names]
         align = str(body.get("align", "shift"))
         ref_temp = body.get("ref_temp", None)
-        res = tid.identify_thermal_drift(runs, ref_temp_c=ref_temp, align_mode=align)
+        fit_temp_max = body.get("fit_temp_max", 42.0) if "fit_temp_max" not in body else body.get("fit_temp_max")
+        res = tid.identify_thermal_drift(
+            runs,
+            ref_temp_c=ref_temp,
+            align_mode=align,
+            fit_temp_max_c=fit_temp_max,
+        )
         vis = tid.build_thermal_visual_payload(runs, res)
         tid.write_thermal_dashboard(runs, res, self.log_dir)
         with self.lock:
             self.last_fit = vis
             pass_n = sum(1 for a in vis["axes"] if a["recommend_write"])
-            self.events.append({"time": datetime.now().strftime("%H:%M:%S"), "actor": actor, "msg": f"辨识({align}): ΔT={vis['temp_span_c']:.1f}°C, {pass_n}/3 轴通过"})
+            band_tag = f"≤{vis['fit_temp_max_c']:.0f}°C" if vis.get("fit_temp_max_c") is not None else "全温区"
+            self.events.append({"time": datetime.now().strftime("%H:%M:%S"), "actor": actor, "msg": f"辨识({align},{band_tag}): ΔT={vis['temp_span_c']:.1f}°C, {pass_n}/3 轴通过"})
             self.events = self.events[-30:]
             self.rev += 1
         return vis
@@ -1862,7 +2329,38 @@ class ThermalStudioContext:
         self.log_event("UI", f"保存报告 {html_path.name}")
         return {"html": str(html_path), "markdown": str(self.log_dir / "DASHBOARD.md")}
 
-    def start_pull(self, tag: str, actor: str = "UI", auto_fit: bool = True) -> str:
+    def clear_history(self, delete_files: bool = False, actor: str = "UI") -> dict[str, Any]:
+        deleted_bins = 0
+        if delete_files:
+            for p in list(self.log_dir.glob("*.bin")):
+                try:
+                    p.unlink()
+                    deleted_bins += 1
+                except OSError:
+                    pass
+            (self.log_dir / "DASHBOARD.md").unlink(missing_ok=True)
+            charts_dir = self.log_dir / "_charts"
+            if charts_dir.is_dir():
+                for svg in charts_dir.glob("*.svg"):
+                    svg.unlink(missing_ok=True)
+        with self.lock:
+            self.last_fit = None
+            if delete_files:
+                self.events = []
+            msg = f"彻底清理历史录包 ({deleted_bins} 个 .bin)" if delete_files else "清空画布视图残留"
+            self.events.append({"time": datetime.now().strftime("%H:%M:%S"), "actor": actor, "msg": msg})
+            self.events = self.events[-30:]
+            self.rev += 1
+            rev = self.rev
+        return {"ok": True, "deletedBins": deleted_bins, "rev": rev}
+
+    def start_pull(
+        self,
+        tag: str,
+        actor: str = "UI",
+        auto_fit: bool = True,
+        fit_temp_max: float | None = 42.0,
+    ) -> str:
         safe = "".join(ch for ch in tag if ch.isalnum() or ch in ("_", "-")) or "sweep"
         out_path = self.log_dir / f"{safe}_{datetime.now().strftime('%H%M%S')}.bin"
         with self.lock:
@@ -1881,7 +2379,7 @@ class ThermalStudioContext:
                 fitted = False
                 if auto_fit:
                     try:
-                        self.fit({"actor": actor})
+                        self.fit({"actor": actor, "fit_temp_max": fit_temp_max})
                         fitted = True
                     except Exception:
                         fitted = False
@@ -1967,10 +2465,18 @@ def make_handler(ctx: ThermalStudioContext):
                     ctx.log_event(str(body.get("actor", "UI")), "挂载温漂实时曲线")
                     self._send_json(res)
                 elif path == "/api/pull":
-                    job_id = ctx.start_pull(str(body.get("tag", "sweep")), actor=str(body.get("actor", "UI")), auto_fit=bool(body.get("auto_fit", True)))
+                    fit_max = body.get("fit_temp_max", 42.0) if "fit_temp_max" not in body else body.get("fit_temp_max")
+                    job_id = ctx.start_pull(
+                        str(body.get("tag", "sweep")),
+                        actor=str(body.get("actor", "UI")),
+                        auto_fit=bool(body.get("auto_fit", True)),
+                        fit_temp_max=fit_max,
+                    )
                     self._send_json({"jobId": job_id})
                 elif path == "/api/save-report":
                     self._send_json(ctx.save_reports_to_workspace())
+                elif path == "/api/clear":
+                    self._send_json(ctx.clear_history(delete_files=bool(body.get("delete_files", False)), actor=str(body.get("actor", "UI"))))
                 elif path == "/api/shutdown":
                     self._send_json({"ok": True})
                     threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -1984,9 +2490,15 @@ def make_handler(ctx: ThermalStudioContext):
     return Handler
 
 
-def export_standalone_report(out_html: Path, files: list[Path], align: str = "shift", ref_temp: float | None = None) -> dict[str, Any]:
+def export_standalone_report(
+    out_html: Path,
+    files: list[Path],
+    align: str = "shift",
+    ref_temp: float | None = None,
+    fit_temp_max: float | None = 42.0,
+) -> dict[str, Any]:
     runs = [tid.load_thermal_dump(p) for p in files]
-    res = tid.identify_thermal_drift(runs, ref_temp_c=ref_temp, align_mode=align)
+    res = tid.identify_thermal_drift(runs, ref_temp_c=ref_temp, align_mode=align, fit_temp_max_c=fit_temp_max)
     vis = tid.build_thermal_visual_payload(runs, res)
     out_html.parent.mkdir(parents=True, exist_ok=True)
     out_html.write_text(render_html({"runs": vis["runs"], "fit": vis}), encoding="utf-8")
@@ -2010,12 +2522,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--files", nargs="*", type=Path, default=[], help="搭配 --export-html 使用的 .bin")
     parser.add_argument("--align", choices=("shift", "edge"), default="shift")
     parser.add_argument("--ref-temp", type=float, default=None)
+    parser.add_argument("--fit-max-temp", type=float, default=42.0, help="拟合温度上限 °C（默认 42.0 聚焦低温工作区；传 0 表示全温区）")
     args = parser.parse_args(argv)
 
     if args.export_html is not None:
         if not args.files:
             parser.error("--export-html 需要至少一个 --files .bin")
-        vis = export_standalone_report(args.export_html, args.files, align=args.align, ref_temp=args.ref_temp)
+        fit_max = None if (args.fit_max_temp is not None and args.fit_max_temp <= 0) else args.fit_max_temp
+        vis = export_standalone_report(args.export_html, args.files, align=args.align, ref_temp=args.ref_temp, fit_temp_max=fit_max)
         print(f"已生成离线温漂报告: {args.export_html} (温跨={vis['temp_span_c']:.1f}°C)")
         return 0
 

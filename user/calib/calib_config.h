@@ -15,7 +15,7 @@
  *    0U：正式默认，直接加载 bias_config.h 固定零偏；
  *    1U：启动时动态创建 Calib_Task 预热并静态采集，完成后自动退出并交接结果。 */
 #ifndef CAL_ON_STARTUP
-#define CAL_ON_STARTUP                 0U
+#define CAL_ON_STARTUP                 1U
 #endif
 
 /* 静止校准模式下是否先执行加速度计机械自检（仅 CAL_ON_STARTUP != 0U 时生效）。 */

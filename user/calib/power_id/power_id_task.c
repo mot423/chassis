@@ -69,7 +69,7 @@ void PowerId_Task(void *argument)
     bool has_fault_beep = false;
     if (buzzer_ready && prev_state == (uint32_t)CHASSIS_POWER_ID_ARMED)
     {
-        buzzer_play(BUZZER_TONE_STEP_DONE);
+        buzzer_play(BUZZER_MELODY_DOUBLE_PULSE);
     }
 
     uint32_t next_tick = osKernelGetTickCount();
@@ -125,21 +125,21 @@ void PowerId_Task(void *argument)
                 if (cur_state == (uint32_t)CHASSIS_POWER_ID_RECORDING
                     && (prev_state != (uint32_t)CHASSIS_POWER_ID_RECORDING || cur_run_id != prev_run_id))
                 {
-                    buzzer_play(BUZZER_TONE_START);
+                    buzzer_play(BUZZER_MELODY_BEEP_SINGLE);
                     rec_start_tick = port_snap.send_tick;
                     has_fault_beep = false;
                 }
                 else if (cur_state == (uint32_t)CHASSIS_POWER_ID_ARMED
                          && prev_state != (uint32_t)CHASSIS_POWER_ID_ARMED)
                 {
-                    buzzer_play(BUZZER_TONE_STEP_DONE);
+                    buzzer_play(BUZZER_MELODY_DOUBLE_PULSE);
                 }
                 else if (cur_state == (uint32_t)CHASSIS_POWER_ID_DONE
                          && prev_state != (uint32_t)CHASSIS_POWER_ID_DONE)
                 {
                     const bool has_valid = (chassis_power_id_log.header.count > 0U)
                         && (chassis_power_id_log.header.dropped_cycles < chassis_power_id_log.header.total_cycles);
-                    buzzer_play(has_valid ? BUZZER_TONE_SUCCESS : BUZZER_TONE_ERROR);
+                    buzzer_play(has_valid ? BUZZER_MELODY_ARPEGGIO_UP_3 : BUZZER_MELODY_ALARM_LONG);
                 }
                 else if (cur_state == (uint32_t)CHASSIS_POWER_ID_RECORDING)
                 {
@@ -152,7 +152,7 @@ void PowerId_Task(void *argument)
                         && (!has_fault_beep
                             || (uint32_t)(port_snap.send_tick - last_fault_beep_tick) >= POWER_ID_FAULT_BEEP_COOLDOWN_MS))
                     {
-                        buzzer_play(BUZZER_TONE_ERROR);
+                        buzzer_play(BUZZER_MELODY_ALARM_LONG);
                         last_fault_beep_tick = port_snap.send_tick;
                         has_fault_beep = true;
                     }

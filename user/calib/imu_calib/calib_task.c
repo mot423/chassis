@@ -148,7 +148,7 @@ void Calib_Task(void *argument)
     if (heater_init() && buzzer_init())
     {
         success = run_gyro_cal();
-        buzzer_play(success ? BUZZER_TONE_SUCCESS : BUZZER_TONE_ERROR);
+        buzzer_play(success ? BUZZER_MELODY_ARPEGGIO_UP_3 : BUZZER_MELODY_ALARM_DOWN_2);
         if (!success)
         {
             heater_stop();
@@ -252,7 +252,6 @@ static bool run_gyro_cal(void)
     cal_session_default(&calibration_config);
     cal_session_init(&calibration_session, &calibration_config);
     cal_session_start(&calibration_session);
-    buzzer_play(BUZZER_TONE_START);
 
 #if CAL_ACCEL_SELFTEST_ENABLE != 0U
 #if CAL_ON_STARTUP != 0U
@@ -273,6 +272,8 @@ static bool run_gyro_cal(void)
         return false;
     }
 #endif
+    /* 放在机械自检忙等之后再鸣响，避免高优先级忙等阻塞低优先级定时器任务拉长首声。 */
+    buzzer_play(BUZZER_MELODY_BEEP_SINGLE);
 #if CAL_ON_STARTUP != 0U
     imu_calib_live.selftest_ok = 1U;
     calib_live_sync_session(osKernelGetTickCount(), false, CAL_BUSY);
@@ -353,7 +354,7 @@ static bool run_gyro_cal(void)
                 if (previous_state == CAL_SESSION_WARMUP
                     && current_state == CAL_SESSION_SAMPLE)
                 {
-                    buzzer_play(BUZZER_TONE_STEP_DONE);
+                    buzzer_play(BUZZER_MELODY_CHIRP_UP_2);
                 }
                 if (status == CAL_OK)
                 {

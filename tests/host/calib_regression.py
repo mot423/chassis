@@ -155,9 +155,9 @@ bool heater_init(void)
     return !heater_fail;
 }
 bool buzzer_init(void) { assert_pending(); return !buzzer_fail; }
-void buzzer_play(buzzer_tone_t tone)
+void buzzer_play(buzzer_melody_id_t melody_id)
 {
-    assert_pending(); tones |= 1U << tone;
+    assert_pending(); tones |= 1U << melody_id;
 }
 bool heater_update(float temperature, float dt)
 {
@@ -265,7 +265,7 @@ int main(void)
     Calib_GetBias(gyro_bias, &gyro_bias_sigma);
     assert(gyro_bias[0] == 0.001f && gyro_bias[1] == -0.002f && gyro_bias[2] == 0.003f);
     assert(gyro_bias_sigma == GYRO_SIGMA_MIN && !stop_calls);
-    assert((tones & (1U << BUZZER_TONE_SUCCESS)) != 0 && attributes->stack_size == 2048);
+    assert((tones & (1U << BUZZER_MELODY_ARPEGGIO_UP_3)) != 0 && attributes->stack_size == 2048);
     assert(imu_calib_live.stage == IMU_CALIB_STAGE_DONE && imu_calib_live.ready == 1U && imu_calib_live.failed == 0U);
     assert(imu_calib_live.progress_pct == 100U && imu_calib_live.last_status == CAL_OK && imu_calib_live.selftest_ok == 1U);
     assert(imu_calib_live.bias_x == 0.001f && imu_calib_live.bias_y == -0.002f && imu_calib_live.bias_z == 0.003f);
@@ -296,7 +296,7 @@ int main(void)
         if (sample_fail) assert(imu_calib_live.last_status == CAL_GYR_MOTION);
         assert(stop_calls == ((sample_fail || heat_update_fail || selftest_fail || gyro_stall) ? 1U : 0U));
         if (sample_fail || heat_update_fail || selftest_fail || gyro_stall)
-            assert((tones & (1U << BUZZER_TONE_ERROR)) != 0);
+            assert((tones & (1U << BUZZER_MELODY_ALARM_DOWN_2)) != 0);
     }
 
     /* !have_temp 期间读温受 250 ms 周期门控，不每 1 ms 读温；失败调 heater_report_read_error 不调 heater_update。 */
@@ -318,7 +318,7 @@ int main(void)
     assert(startup_ready()); assert_fixed();
     assert(!Calib_IsReady() && Calib_IsFailed() && heater_calls == 2U);
     assert(heater_err_calls == 1U && heater_update_calls == 0U && stop_calls == 1U);
-    assert((tones & (1U << BUZZER_TONE_ERROR)) != 0);
+    assert((tones & (1U << BUZZER_MELODY_ALARM_DOWN_2)) != 0);
 
     puts("校准启动: 机械自检适配/失败恢复/DRDY绑定解绑/超时失联/首拍兜底/读温容错/结果交接全部通过");
 #else

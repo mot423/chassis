@@ -97,6 +97,7 @@ __EMBERPROBE_BASE_CSS__
     <span class="sep"></span>
     <button class="btn-ghost" id="btnAddWatches" onclick="addEmberWatches()" title="挂载实时功率变量到 EmberProbe 曲线">挂载曲线</button>
     <button class="btn-ghost" id="btnExportHtml" onclick="exportHtmlReport()" title="导出单文件离线报告并更新 DASHBOARD.md">保存报告</button>
+    <button class="btn-ghost" id="btnClearView" onclick="openClearModal()" title="清空上一次标定的画布残留或清理历史录包">清空历史</button>
   </div>
 </header>
 
@@ -181,6 +182,26 @@ __EMBERPROBE_BASE_CSS__
             </div>
           </div>
           <div class="plot-bd">
+            <div class="step-strip" id="powerWfSteps">
+              <div class="step-pill" id="psStatic"><span>1. 静止 P0</span><span id="psStaticVal">0/80</span></div>
+              <div class="step-pill" id="psAir"><span>2. 空转 K2</span><span id="psAirVal">0/150</span></div>
+              <div class="step-pill" id="psTorque"><span>3. 大扭 K1</span><span id="psTorqueVal">0/120</span></div>
+              <div class="step-pill" id="psDyn"><span>4. 强动态 Δt</span><span id="psDynVal">0/150</span></div>
+              <div class="step-pill" id="psVal"><span>5. 留出验证</span><span id="psValVal">待录</span></div>
+            </div>
+            <div class="gauge-box" id="powerWfGauge" style="margin:0 0 4px">
+              <div class="gauge-hd">
+                <span id="powerWfLabel">底盘功率标定总进度（补齐四象限 + 留出验证）</span>
+                <span id="powerWfPct">0%</span>
+              </div>
+              <div class="wf-prog-wrap" title="四象限激励覆盖 + 独立留出集验证；录制期间实时显示 CCMRAM 进度">
+                <div class="wf-prog-bar" id="powerWfBar"></div>
+                <span class="wf-prog-tick" style="left:20%"></span>
+                <span class="wf-prog-tick" style="left:40%"></span>
+                <span class="wf-prog-tick" style="left:60%"></span>
+                <span class="wf-prog-tick" style="left:80%"></span>
+              </div>
+            </div>
             <div class="channel-strip" id="channelStrip" title="单击开关通道，双击独显单通道">
               <div class="ch-pill" data-ch="cap" onclick="toggleChannel('cap')" ondblclick="soloChannel('cap')" title="实测超电功率（双击独显）">
                 <span class="ch-bar" style="background:var(--ch-cap)"></span><span class="ch-name">P_cap</span><span class="ch-val" id="cvValCap">--</span>
@@ -450,6 +471,28 @@ __EMBERPROBE_BASE_CSS__
       <button onclick="closeConfirm()">取消</button>
       <button class="btn-ember" onclick="submitConfirm(false)">仅本次允许</button>
       <button class="btn-ok" onclick="submitConfirm(true)">允许并记住 24h</button>
+    </div>
+  </div>
+</div>
+
+<!-- 清空画布与历史录包确认弹窗 -->
+<div class="modal-bg" id="clearModal" onclick="if(event.target===this) closeClearModal()">
+  <div class="modal" role="dialog" aria-modal="true" style="max-width:440px">
+    <div class="modal-hd">
+      <span style="font-size:12px;font-weight:600;color:var(--text-bright)">清空功率标定画面与历史残留</span>
+      <button class="btn-ghost btn-mini" onclick="closeClearModal()">✕</button>
+    </div>
+    <div class="modal-bd" style="font-size:11.5px;line-height:1.6;color:var(--text)">
+      <p style="margin:0 0 8px">当前 <code style="color:var(--ember-hi)">power_id_logs/</code> 中有 <b id="clearBinCount">0</b> 个历史录包。</p>
+      <ul style="margin:0;padding-left:16px;color:var(--muted)">
+        <li><b>仅清空画面</b>：清除当前全部曲线、延迟扫描、四象限与拟合表残留，<b>保留</b>磁盘 <code>.bin</code> 录包。</li>
+        <li><b>彻底清理目录</b>：删除历史 <code>.bin</code>、<code>session.json</code>、<code>DASHBOARD.md</code> 与 <code>_charts/*.svg</code>（保留已归档离线 HTML 报告），从零开始新一轮标定。</li>
+      </ul>
+    </div>
+    <div class="modal-ft">
+      <button onclick="closeClearModal()">取消</button>
+      <button class="btn-ember" onclick="executeClear(false)">仅清空画面</button>
+      <button class="btn-danger" onclick="executeClear(true)">彻底清理录包与画面</button>
     </div>
   </div>
 </div>
@@ -1157,6 +1200,7 @@ function renderLive() {
   bar.classList.toggle("ok", st === 3 && cnt > 0);
   document.getElementById("gaugeLabel").textContent = `CCMRAM · #${C?.run_id ?? 0}`;
   document.getElementById("gaugePct").textContent = `${pct}% (${cnt}/1600)`;
+  updatePowerWorkflowBar();
 
   const mcuDec = C?.decimation ? Number(C.decimation) : null;
   if (mcuDec !== null && mcuDec !== state.lastMcuDecimation) {
@@ -1504,7 +1548,7 @@ async function syncFromServer(force = false) {
       renderRuns();
       renderActivity();
       if (st.fit) { state.fit = st.fit; renderFit(); }
-      else drawAll();
+      else clearFitUI();
       updateNextStepSuggestion();
     }
   } catch (e) {
@@ -1636,6 +1680,119 @@ async function exportHtmlReport() {
   } catch (e) { setToast("fitToast", "保存失败: " + e.message, "err"); }
 }
 
+function updatePowerWorkflowBar() {
+  const F = state.fit;
+  const L = state.live?.live;
+  const st = Number(L?.state ?? state.live?.ctrl?.state ?? 0);
+  const recPct = Number(L?.progress_pct || 0);
+  const setPS = (id, cls, val) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.className = "step-pill" + (cls ? " " + cls : "");
+    const vEl = document.getElementById(id + "Val");
+    if (vEl && val !== undefined) vEl.textContent = val;
+  };
+  let doneCnt = 0;
+  let totalPct = 0;
+  if (F?.coverage?.quadrants) {
+    const q = F.coverage.quadrants;
+    const items = [
+      ["psStatic", q.static],
+      ["psAir", q.air_spin],
+      ["psTorque", q.high_torque],
+      ["psDyn", q.dynamic]
+    ];
+    items.forEach(([id, info]) => {
+      if (!info) return;
+      if (info.ok) doneCnt++;
+      const frac = Math.min(1, Number(info.count || 0) / Math.max(1, Number(info.target || 1)));
+      totalPct += frac * 20;
+      setPS(id, info.ok ? "done" : (info.count > 0 ? "active" : ""), `${info.count}/${info.target}`);
+    });
+    const hasVal = Boolean(F.val_metrics && F.val_metrics.n_samples > 0);
+    if (hasVal) { doneCnt++; totalPct += 20; }
+    setPS("psVal", hasVal ? "done" : "", hasVal ? `RMSE ${F.val_metrics.rmse_w.toFixed(1)}W` : "待录");
+  } else {
+    setPS("psStatic", "", "0/80"); setPS("psAir", "", "0/150");
+    setPS("psTorque", "", "0/120"); setPS("psDyn", "", "0/150"); setPS("psVal", "", "待录");
+  }
+
+  const bar = document.getElementById("powerWfBar");
+  const lbl = document.getElementById("powerWfLabel");
+  const pctEl = document.getElementById("powerWfPct");
+  if (!bar || !lbl || !pctEl) return;
+
+  if (st === 2) {
+    bar.style.width = `${Math.max(0, Math.min(100, recPct))}%`;
+    bar.className = "wf-prog-bar";
+    lbl.textContent = `正在高速录制 CCMRAM（第 ${state.live?.ctrl?.run_id ?? 0} 组 · 录满后自动冻结并蜂鸣 3 声）`;
+    pctEl.textContent = `录制 ${recPct}%`;
+  } else {
+    const p = Math.round(Math.max(0, Math.min(100, totalPct)));
+    bar.style.width = `${p}%`;
+    bar.className = "wf-prog-bar" + (doneCnt >= 5 ? " ok" : "");
+    lbl.textContent = doneCnt >= 5
+      ? `5/5 工况全部就绪（cond=${F?.cond_number ?? "--"}，可实车在线预览并回填宏）`
+      : (st === 1 ? `已就绪 ARMED（已完成 ${doneCnt}/5 组，拨离急停自动开录）` : `底盘功率标定进度（已完成 ${doneCnt}/5 组）`);
+    pctEl.textContent = `${p}% (${doneCnt}/5)`;
+  }
+}
+
+function clearFitUI() {
+  state.fit = null;
+  state.scope.viewMin = null; state.scope.viewMax = null;
+  state.scope.yViewMin = null; state.scope.yViewMax = null;
+  state.scope.hoverIdx = -1;
+  ["outK1", "outK2", "outP0"].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = "--"; });
+  [["diagCond", "cond --"], ["diagCorr", "corr --"], ["diagSrc", "--"], ["delaySummary", "--"], ["covBadge", "--"], ["marginBadge", "--"]].forEach(([id, txt]) => {
+    const el = document.getElementById(id);
+    if (el) { el.textContent = txt; el.className = "tag"; }
+  });
+  const rs = document.getElementById("residSummary");
+  if (rs) rs.textContent = "RMSE --";
+  const mb = document.getElementById("macroBox");
+  if (mb) mb.innerHTML = '<span class="tok-cmt">// 已清空，拉取新录包后自动重拟合</span>';
+  const cg = document.getElementById("covGrid");
+  if (cg) cg.innerHTML = "";
+  const ca = document.getElementById("covAdvice");
+  if (ca) ca.innerHTML = "";
+  const tb = document.querySelector("#metricsTable tbody");
+  if (tb) tb.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--dim);padding:12px">待拟合</td></tr>';
+  setStage("st5", "idle", "--");
+  setStage("st6", "idle", "--");
+  setStage("st7", "idle", "--");
+  updatePowerWorkflowBar();
+  drawAll();
+}
+
+function openClearModal() {
+  if (IS_STATIC) return;
+  const el = document.getElementById("clearBinCount");
+  if (el) el.textContent = String(state.runs.length);
+  document.getElementById("clearModal").style.display = "flex";
+}
+
+function closeClearModal() {
+  const m = document.getElementById("clearModal");
+  if (m) m.style.display = "none";
+}
+
+async function executeClear(deleteFiles) {
+  closeClearModal();
+  try {
+    const res = await api("/api/clear", { method: "POST", body: JSON.stringify({ delete_files: Boolean(deleteFiles), actor: "UI" }) });
+    if (deleteFiles) {
+      state.roles = {};
+      state.userPickedTag = false;
+    }
+    clearFitUI();
+    await syncFromServer(true);
+    const msg = deleteFiles ? `已彻底清理 ${res.deletedBins || 0} 个历史录包并重置画面` : "已清空当前画布残留（磁盘录包保留）";
+    setToast("liveToast", msg, "ok");
+    setStatusBar(msg);
+  } catch (e) { setToast("liveToast", "清理失败: " + e.message, "err"); }
+}
+
 function renderFit() {
   const F = state.fit;
   if (!F) return;
@@ -1697,6 +1854,7 @@ function renderFit() {
   document.getElementById("residSummary").textContent = refM
     ? `${F.val_metrics ? "Val" : "Trn"} RMSE ${refM.rmse_w.toFixed(2)}W · P95 ${refM.p95_abs_w.toFixed(2)}W`
     : "RMSE --";
+  updatePowerWorkflowBar();
 
   const rows = [
     ["Train", F.train_metrics, "var(--info)"],
@@ -2436,7 +2594,8 @@ document.getElementById("cvHist").addEventListener("mousemove", (ev) => {
 window.addEventListener("keydown", (ev) => {
   const tag = (ev.target?.tagName || "").toUpperCase();
   if (ev.key === "Escape") {
-    if (document.getElementById("confirmModal").style.display === "flex") closeConfirm();
+    if (document.getElementById("clearModal")?.style.display === "flex") closeClearModal();
+    else if (document.getElementById("confirmModal").style.display === "flex") closeConfirm();
     else if (state.scope.frozen) toggleFreeze(false);
     return;
   }
@@ -3027,6 +3186,35 @@ class StudioContext:
         self.log_event("UI", f"保存报告 {html_path.name}")
         return {"html": str(html_path), "markdown": str(md_path)}
 
+    def clear_history(self, delete_files: bool = False, actor: str = "UI") -> dict[str, Any]:
+        deleted_bins = 0
+        if delete_files:
+            for p in list(self.log_dir.glob("*.bin")):
+                try:
+                    p.unlink()
+                    deleted_bins += 1
+                except OSError:
+                    pass
+            (self.log_dir / "DASHBOARD.md").unlink(missing_ok=True)
+            (self.log_dir / "session.json").unlink(missing_ok=True)
+            charts_dir = self.log_dir / "_charts"
+            if charts_dir.is_dir():
+                for svg in charts_dir.glob("*.svg"):
+                    svg.unlink(missing_ok=True)
+        with self.lock:
+            self.last_fit = None
+            if delete_files:
+                self.last_roles = {}
+                self.events = []
+            msg = f"彻底清理历史录包 ({deleted_bins} 个 .bin)" if delete_files else "清空画布视图残留"
+            self.events.append({"time": datetime.now().strftime("%H:%M:%S"), "actor": actor, "msg": msg})
+            self.events = self.events[-30:]
+            self.rev += 1
+            if not delete_files:
+                self._persist_locked()
+            rev = self.rev
+        return {"ok": True, "deletedBins": deleted_bins, "rev": rev}
+
     def start_pull(self, tag: str, actor: str = "UI", auto_fit: bool = True) -> str:
         safe_tag = "".join(ch for ch in tag if ch.isalnum() or ch in ("_", "-")) or "capture"
         stamp = datetime.now().strftime("%H%M%S")
@@ -3199,6 +3387,8 @@ def make_handler(ctx: StudioContext):
                     self._send_json({"jobId": job_id})
                 elif path == "/api/save-report":
                     self._send_json(ctx.save_reports_to_workspace())
+                elif path == "/api/clear":
+                    self._send_json(ctx.clear_history(delete_files=bool(body.get("delete_files", False)), actor=str(body.get("actor", "UI"))))
                 elif path == "/api/shutdown":
                     self._send_json({"ok": True})
                     threading.Thread(target=self.server.shutdown, daemon=True).start()
