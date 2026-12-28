@@ -1,0 +1,21 @@
+{
+  "rev": 2,
+  "roles": {
+    "idle_194123.bin": "train"
+  },
+  "options": {
+    "source": "fdb",
+    "fixed_p0": null,
+    "use_lpf": true,
+    "balanced": true,
+    "huber": true
+  },
+  "events": [
+    {
+      "time": "19:41:35",
+      "actor": "UI",
+      "msg": "拉取 idle_194123.bin (1600帧, train)"
+    }
+  ],
+  "summary": null
+}
