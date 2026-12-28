@@ -123,9 +123,12 @@ flowchart LR
 
 ## 快速开始
 
-### 1. 交叉编译固件（CMake + Ninja + ARM GCC）
+### 1. 获取代码与交叉编译固件（CMake + Ninja + ARM GCC）
 
 ```bash
+git clone git@github.com:mot423/chassis.git
+cd chassis
+
 # 配置并编译 Debug 固件
 cmake --preset Debug
 cmake --build build/Debug
@@ -170,7 +173,7 @@ python3 tools/chassis_power_id_studio.py
 ## 目录结构
 
 ```text
-sentry_chassis/
+chassis/
 ├── Core/                      # STM32CubeMX 生成的外设与 FreeRTOS 初始化代码
 ├── Drivers/ & Middlewares/    # STM32 HAL、CMSIS-DSP 与 FreeRTOS 源码
 ├── user/
