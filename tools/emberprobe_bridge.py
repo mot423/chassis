@@ -731,6 +731,7 @@ def pull_struct_array_slices(
 def pull_ccmr_log(
     out_path: Path,
     progress_cb: Callable[[int, int, str], None] | None = None,
+    header_validator: Callable[[pid_tool.PowerIdHeader], None] | None = None,
 ) -> tuple[Path, pid_tool.PowerIdRun]:
     """通过 EmberProbe MCP 无线切片拉取 chassis_power_id_log 并保存为标准 .bin 文件。"""
     if progress_cb:
@@ -780,10 +781,13 @@ def pull_ccmr_log(
                 "PWID_EMPTY_BUFFER",
                 "Recorded sample count is 0",
                 "CCMRAM 中尚无录制帧。",
-                ["先点击「录 P0」或「ARM」完成一次录制后再拉取。"],
+                ["先点击「① 自动P0」「② 自动空转」或「③~⑤ ARM」完成一次录制后再拉取。"],
                 retryable=False,
             ),
         )
+
+    if header_validator is not None:
+        header_validator(header)
 
     elems = pull_struct_array_slices(
         "chassis_power_id_log.samples",

@@ -12,46 +12,46 @@
 
 #define BUZZER_ARRAY_LEN(arr) ((uint16_t)(sizeof(arr) / sizeof((arr)[0])))
 
-/* 内置悦耳预设曲调表（全部围绕 C 板实测高响度甜区设计，避开 3300 Hz 谐振谷）。 */
+/* 内置预设曲调表（主响度对齐 C 板无源蜂鸣器 4000 Hz 额定谐振峰）。 */
 static const buzzer_note_t notes_beep_single[] = {
-    {BUZZER_NOTE_C7, 140U, 0U},
+    {BUZZER_NOTE_PEAK, 140U, 0U},
 };
 
 static const buzzer_note_t notes_double_pulse[] = {
-    {BUZZER_NOTE_C7, 110U, 70U},
-    {BUZZER_NOTE_C7, 130U, 0U},
+    {BUZZER_NOTE_PEAK, 110U, 70U},
+    {BUZZER_NOTE_PEAK, 130U, 0U},
 };
 
 static const buzzer_note_t notes_chirp_up_2[] = {
-    {BUZZER_NOTE_C7, 110U, 60U},
-    {BUZZER_NOTE_E7, 150U, 0U},
+    {BUZZER_NOTE_A7,   110U, 60U},
+    {BUZZER_NOTE_PEAK, 150U, 0U},
 };
 
 static const buzzer_note_t notes_chirp_down_2[] = {
-    {BUZZER_NOTE_E7, 110U, 60U},
-    {BUZZER_NOTE_C7, 160U, 0U},
+    {BUZZER_NOTE_PEAK, 110U, 60U},
+    {BUZZER_NOTE_A7,   160U, 0U},
 };
 
 static const buzzer_note_t notes_arpeggio_up_3[] = {
-    {BUZZER_NOTE_C7, 110U, 50U},
-    {BUZZER_NOTE_D7, 110U, 50U},
-    {BUZZER_NOTE_E7, 180U, 0U},
+    {BUZZER_NOTE_G7,   110U, 50U},
+    {BUZZER_NOTE_A7,   110U, 50U},
+    {BUZZER_NOTE_PEAK, 180U, 0U},
 };
 
 static const buzzer_note_t notes_fanfare_up_4[] = {
-    {BUZZER_NOTE_G6,  90U, 40U},
-    {BUZZER_NOTE_C7,  90U, 40U},
-    {BUZZER_NOTE_E7, 110U, 50U},
-    {BUZZER_NOTE_B7, 200U, 0U},
+    {BUZZER_NOTE_E7,   90U, 40U},
+    {BUZZER_NOTE_G7,   90U, 40U},
+    {BUZZER_NOTE_A7,   110U, 50U},
+    {BUZZER_NOTE_PEAK, 200U, 0U},
 };
 
 static const buzzer_note_t notes_alarm_long[] = {
-    {BUZZER_NOTE_C7, 750U, 0U},
+    {BUZZER_NOTE_PEAK, 750U, 0U},
 };
 
 static const buzzer_note_t notes_alarm_down_2[] = {
-    {BUZZER_NOTE_C7, 180U, 70U},
-    {BUZZER_NOTE_G6, 420U, 0U},
+    {BUZZER_NOTE_PEAK, 180U, 70U},
+    {BUZZER_NOTE_G7,   420U, 0U},
 };
 
 static const buzzer_melody_t preset_melodies[BUZZER_MELODY_COUNT] = {

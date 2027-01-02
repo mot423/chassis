@@ -53,21 +53,26 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="输出当前面板会话状态 + 车端实时遥测 JSON")
-    p_arm = sub.add_parser("arm", help="设置采样分频并让车端进入 ARMED（准备下一组）")
+    p_arm = sub.add_parser("arm", help="设置采样分频并让车端进入 ARMED（推摇杆/起速瞬间自动开录，无需切急停）")
     p_arm.add_argument("--decimation", type=int, choices=(1, 2, 5), default=None)
     p_arm.add_argument("--confirm", default=None)
     p_arm.add_argument("--remember", action="store_true")
 
-    p_start = sub.add_parser("start-idle", help="立即触发录制（含 STOP 静止测 P0）")
+    p_start = sub.add_parser("start-idle", help="一键自动录静止空载 P0（500 Hz × 1.5 s 自动冻结）")
     p_start.add_argument("--confirm", default=None)
     p_start.add_argument("--remember", action="store_true")
 
-    p_stop = sub.add_parser("stop", help="提前冻结当前录制到 DONE")
+    p_air = sub.add_parser("auto-air", help="架空自动空转扫速 K2（须四轮离地且遥控 s2=1,s1=1 摇杆回中，250 Hz × 6.4 s）")
+    p_air.add_argument("--confirm", default=None)
+    p_air.add_argument("--remember", action="store_true")
+
+    p_stop = sub.add_parser("stop", help="提前冻结当前录制到 DONE，并立即中止自动扫速")
     p_stop.add_argument("--confirm", default=None)
     p_stop.add_argument("--remember", action="store_true")
 
     p_pull = sub.add_parser("pull", help="经 EmberProbe 无线拉取当前录包并自动重拟合刷新 VS Code 面板")
     p_pull.add_argument("--tag", default="dyn_train", help="文件前缀：idle / air / torque / dyn_train / dyn_val")
+    p_pull.add_argument("--force", action="store_true", help="强制拉取（跳过重复 run_id 防呆）")
 
     p_fit = sub.add_parser("fit", help="按当前面板勾选（或指定文件）重拟合并刷新面板与 DASHBOARD.md")
     p_fit.add_argument("--source", choices=("fdb", "cmd"), default=None)
@@ -102,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
 
-    if args.cmd in ("arm", "start-idle", "stop"):
+    if args.cmd in ("arm", "start-idle", "auto-air", "stop"):
         assign: dict[str, Any] = {}
         if args.cmd == "arm":
             if args.decimation is not None:
@@ -110,11 +115,14 @@ def main(argv: list[str] | None = None) -> int:
             assign["chassis_power_id_ctrl.cmd"] = 2
             label = f"ARM (decimation={args.decimation or '保持'})"
         elif args.cmd == "start-idle":
-            assign["chassis_power_id_ctrl.cmd"] = 1
-            label = "录静止 P0 (START)"
+            assign["chassis_power_id_ctrl.cmd"] = 5
+            label = "自动录静止 P0 (AUTO_IDLE)"
+        elif args.cmd == "auto-air":
+            assign["chassis_power_id_ctrl.cmd"] = 6
+            label = "架空自动空转 K2 (AUTO_AIR)"
         else:
             assign["chassis_power_id_ctrl.cmd"] = 3
-            label = "提前冻结 (STOP)"
+            label = "冻结/急停自动激励 (STOP)"
         if alive:
             res = _http(
                 args.studio,
@@ -134,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "pull":
         if alive:
-            start = _http(args.studio, "POST", "/api/pull", {"tag": args.tag, "actor": "AI", "auto_fit": True})
+            start = _http(args.studio, "POST", "/api/pull", {"tag": args.tag, "actor": "AI", "auto_fit": True, "force": bool(args.force)})
             job_id = start["jobId"]
             while True:
                 time.sleep(0.35)
@@ -144,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
                     return 1 if st.get("error") else 0
         else:
             ctx = studio.StudioContext(args.dir)
-            job_id = ctx.start_pull(args.tag, actor="AI", auto_fit=True)
+            job_id = ctx.start_pull(args.tag, actor="AI", auto_fit=True, force=bool(args.force))
             while True:
                 time.sleep(0.35)
                 st = ctx.jobs[job_id]

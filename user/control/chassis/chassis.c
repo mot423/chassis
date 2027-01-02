@@ -4,6 +4,7 @@
 #include <float.h>
 #include <math.h>
 
+#include "calib_config.h"
 #include "chassis_config.h"
 #include "chassis_port.h"
 #include "chassis_port_config.h"
@@ -49,6 +50,8 @@ static uint32_t spin_stuck_limit;
 static uint32_t spin_cooldown_limit;
 static float spin_phase;
 static float spin_phase_step;
+static float spin_origin_yaw;
+static bool spin_origin_active;
 static int32_t hold_position[CHASSIS_MOTOR_COUNT];
 static bool hold_active;
 static uint32_t auto_hold_cycles;
@@ -77,6 +80,13 @@ _Static_assert(CHASSIS_ANGULAR_I_OUT_MAX >= 0.0f && CHASSIS_ANGULAR_I_SPLIT_MAX 
 _Static_assert(CHASSIS_WHEEL_I_OUT_MAX >= 0.0f && CHASSIS_WHEEL_I_SPLIT_MAX > 0.0f && CHASSIS_WHEEL_OUT_MAX > 0.0f,
                "轮速环积分与输出限幅配置非法");
 _Static_assert(CHASSIS_FOLLOW_I_OUT_MAX >= 0.0f && CHASSIS_FOLLOW_I_SPLIT_MAX > 0.0f, "跟随积分限幅须非负且分离阈值须为正");
+_Static_assert(CHASSIS_SPIN_SPEED_RAD_S > 0.0f && CHASSIS_SPIN_SPEED_RAD_S <= CHASSIS_MAX_ANGULAR_RAD_S,
+               "普通小陀螺角速度须为正且不超过自转上限");
+_Static_assert(CHASSIS_SPIN_VARIABLE_CENTER_RAD_S > 0.0f && CHASSIS_SPIN_VARIABLE_AMPLITUDE_RAD_S >= 0.0f
+               && CHASSIS_SPIN_VARIABLE_CENTER_RAD_S >= CHASSIS_SPIN_VARIABLE_AMPLITUDE_RAD_S
+               && (CHASSIS_SPIN_VARIABLE_CENTER_RAD_S + CHASSIS_SPIN_VARIABLE_AMPLITUDE_RAD_S)
+                   <= CHASSIS_MAX_ANGULAR_RAD_S,
+               "变速小陀螺中心与幅度配置非法");
 
 static int8_t sign_dir(float value)
 {
@@ -411,6 +421,7 @@ static void reset_control(void)
     }
     spin_stuck_cycles = 0U;
     spin_cooldown_cycles = 0U;
+    spin_origin_active = false;
     hold_active = false;
     auto_hold_cycles = 0U;
     auto_hold_active = false;
@@ -432,8 +443,9 @@ static chassis_velocity_t measure_velocity(const chassis_feedback_t *feedback)
 
 static chassis_behavior_t select_free_behavior(const chassis_command_t *command, const chassis_feedback_t *feedback)
 {
-    if (CHASSIS_AUTO_HOLD_ENABLE == 0 || command->remote_lost || !feedback->position_valid
-        || command->stick_x != 0.0f || command->stick_y != 0.0f || command->stick_wz != 0.0f)
+    if (CHASSIS_AUTO_HOLD_ENABLE == 0 || CHASSIS_POWER_ID_ENABLE != 0U || command->remote_lost
+        || !feedback->position_valid || command->stick_x != 0.0f || command->stick_y != 0.0f
+        || command->stick_wz != 0.0f)
     {
         auto_hold_cycles = 0U;
         auto_hold_active = false;
@@ -474,17 +486,14 @@ static void update_spin_watchdog(chassis_behavior_t behavior, const chassis_feed
         return;
     }
 
-    float spin_ratio;
+    float target_spin_rad_s;
     switch (behavior)
     {
-    case CHASSIS_BEHAVIOR_SPIN_SLOW:
-        spin_ratio = CHASSIS_SPIN_SLOW_RATIO;
-        break;
-    case CHASSIS_BEHAVIOR_SPIN_FAST:
-        spin_ratio = CHASSIS_SPIN_FAST_RATIO;
+    case CHASSIS_BEHAVIOR_SPIN:
+        target_spin_rad_s = CHASSIS_SPIN_SPEED_RAD_S;
         break;
     case CHASSIS_BEHAVIOR_SPIN_VARIABLE:
-        spin_ratio = CHASSIS_SPIN_VARIABLE_CENTER_RATIO;
+        target_spin_rad_s = CHASSIS_SPIN_VARIABLE_CENTER_RAD_S;
         break;
     default:
         spin_stuck_cycles = 0U;
@@ -492,7 +501,7 @@ static void update_spin_watchdog(chassis_behavior_t behavior, const chassis_feed
     }
 
     if (!feedback->imu_valid
-        || fabsf(feedback->yaw_rate) >= CHASSIS_SPIN_STUCK_SPEED_RATIO * spin_ratio * CHASSIS_MAX_ANGULAR_RAD_S)
+        || fabsf(feedback->yaw_rate) >= CHASSIS_SPIN_STUCK_SPEED_RATIO * target_spin_rad_s)
     {
         spin_stuck_cycles = 0U;
         return;
@@ -549,7 +558,7 @@ static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_comm
         break;
 
     case CHASSIS_SPIN:
-        behavior = CHASSIS_BEHAVIOR_SPIN_FAST;
+        behavior = CHASSIS_BEHAVIOR_SPIN_VARIABLE;
         request.vx = command->stick_x * CHASSIS_MAX_TRANSLATION_MPS;
         request.vy = command->stick_y * CHASSIS_MAX_TRANSLATION_MPS;
         request.wz = 0.0f;
@@ -573,7 +582,7 @@ static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_comm
         break;
 
     case CHASSIS_SPIN_UNLIMITED:
-        behavior = CHASSIS_BEHAVIOR_SPIN_FAST;
+        behavior = CHASSIS_BEHAVIOR_SPIN;
         request.vx = command->stick_x * CHASSIS_MAX_TRANSLATION_MPS;
         request.vy = command->stick_y * CHASSIS_MAX_TRANSLATION_MPS;
         request.wz = 0.0f;
@@ -594,11 +603,11 @@ static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_comm
     {
         auto_hold_cycles = 0U;
         auto_hold_active = false;
-        behavior = CHASSIS_BEHAVIOR_HOLD;
+        /* 功率标定构建屏蔽驻车，失联直接回退零输出 STOP，避免 HOLD 锁轮力矩污染静止功率辨识。 */
+        behavior = (CHASSIS_POWER_ID_ENABLE != 0U) ? CHASSIS_BEHAVIOR_STOP : CHASSIS_BEHAVIOR_HOLD;
     }
 
-    const bool spin_behavior = behavior == CHASSIS_BEHAVIOR_SPIN_SLOW
-        || behavior == CHASSIS_BEHAVIOR_SPIN_FAST
+    const bool spin_behavior = behavior == CHASSIS_BEHAVIOR_SPIN
         || behavior == CHASSIS_BEHAVIOR_SPIN_VARIABLE;
     /* 遥控小陀螺优先用云台相对角（0x320）解算平移，规避底盘陀螺高速积分漂移；云台离线时回退底盘 IMU。 */
     const bool use_gimbal_spin = (mode != CHASSIS_AUTO) && spin_behavior && feedback->gimbal_online;
@@ -615,8 +624,34 @@ static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_comm
 
     update_spin_watchdog(behavior, feedback);
 
-    /* 云台系相对底盘方向与世界系相反，取 -gimbal_yaw_angle 复用同一旋转公式。 */
-    const float spin_yaw = use_gimbal_spin ? -feedback->gimbal_yaw_angle : feedback->chassis_yaw;
+    /* 无云台遥控小陀螺：切入瞬间锁定当前车头朝向（6D/9D 统一，屏蔽 9D ENU 地磁零点偏移）；
+     * 在普通/变速/不限功率小陀螺间切换不重锁，退出小陀螺、切回云台在线或 reset_control 时清除。 */
+    const bool active_spin = behavior == CHASSIS_BEHAVIOR_SPIN
+        || behavior == CHASSIS_BEHAVIOR_SPIN_VARIABLE;
+    const bool use_imu_spin = active_spin && (mode != CHASSIS_AUTO) && !use_gimbal_spin;
+    float spin_yaw;
+    if (use_gimbal_spin)
+    {
+        spin_origin_active = false;
+        /* 云台系相对底盘方向与世界系相反，取 -gimbal_yaw_angle 复用同一旋转公式。 */
+        spin_yaw = -feedback->gimbal_yaw_angle;
+    }
+    else if (use_imu_spin)
+    {
+        if (!spin_origin_active && isfinite(feedback->chassis_yaw))
+        {
+            spin_origin_yaw = feedback->chassis_yaw;
+            spin_origin_active = true;
+        }
+        spin_yaw = spin_origin_active
+            ? remainderf(feedback->chassis_yaw - spin_origin_yaw, TWO_PI)
+            : feedback->chassis_yaw;
+    }
+    else
+    {
+        spin_origin_active = false;
+        spin_yaw = feedback->chassis_yaw;
+    }
 
     switch (behavior)
     {
@@ -650,23 +685,13 @@ static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_comm
         break;
     }
 
-    case CHASSIS_BEHAVIOR_SPIN_SLOW:
+    case CHASSIS_BEHAVIOR_SPIN:
     {
         const float cos_yaw = cosf(spin_yaw);
         const float sin_yaw = sinf(spin_yaw);
         target->vx = cos_yaw * request.vx + sin_yaw * request.vy;
         target->vy = -sin_yaw * request.vx + cos_yaw * request.vy;
-        target->wz = CHASSIS_SPIN_SLOW_RATIO * (spin_forward ? CHASSIS_MAX_ANGULAR_RAD_S : -CHASSIS_MAX_ANGULAR_RAD_S);
-        break;
-    }
-
-    case CHASSIS_BEHAVIOR_SPIN_FAST:
-    {
-        const float cos_yaw = cosf(spin_yaw);
-        const float sin_yaw = sinf(spin_yaw);
-        target->vx = cos_yaw * request.vx + sin_yaw * request.vy;
-        target->vy = -sin_yaw * request.vx + cos_yaw * request.vy;
-        target->wz = CHASSIS_SPIN_FAST_RATIO * (spin_forward ? CHASSIS_MAX_ANGULAR_RAD_S : -CHASSIS_MAX_ANGULAR_RAD_S);
+        target->wz = spin_forward ? CHASSIS_SPIN_SPEED_RAD_S : -CHASSIS_SPIN_SPEED_RAD_S;
         break;
     }
 
@@ -681,9 +706,9 @@ static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_comm
         {
             spin_phase -= TWO_PI;
         }
-        const float spin_ratio = CHASSIS_SPIN_VARIABLE_CENTER_RATIO
-            + CHASSIS_SPIN_VARIABLE_AMPLITUDE_RATIO * sinf(spin_phase);
-        target->wz = spin_ratio * (spin_forward ? CHASSIS_MAX_ANGULAR_RAD_S : -CHASSIS_MAX_ANGULAR_RAD_S);
+        const float spin_speed = CHASSIS_SPIN_VARIABLE_CENTER_RAD_S
+            + CHASSIS_SPIN_VARIABLE_AMPLITUDE_RAD_S * sinf(spin_phase);
+        target->wz = spin_forward ? spin_speed : -spin_speed;
         break;
     }
 

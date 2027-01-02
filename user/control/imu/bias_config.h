@@ -6,9 +6,9 @@
 #endif
 
 /* 使用静止校准结果替换这些值，单位为 rad/s。 */
-#define GYR_BIAS_X     0.00155f   /* 不执行启动校准时使用的陀螺仪 X 轴零偏，单位 rad/s */
-#define GYR_BIAS_Y     -0.0044f  /* 不执行启动校准时使用的陀螺仪 Y 轴零偏，单位 rad/s*/
-#define GYR_BIAS_Z     -0.00075f  /* 不执行启动校准时使用的陀螺仪 Z 轴零偏，单位 rad/s*/
+#define GYR_BIAS_X     0.00139f   /* 不执行启动校准时使用的陀螺仪 X 轴零偏，单位 rad/s */
+#define GYR_BIAS_Y     -0.00431f  /* 不执行启动校准时使用的陀螺仪 Y 轴零偏，单位 rad/s*/
+#define GYR_BIAS_Z     -0.00077f  /* 不执行启动校准时使用的陀螺仪 Z 轴零偏，单位 rad/s*/
 #define GYR_BIAS_PRIOR_SIGMA 0.0026f  /* 离线固定零偏传给 VQF 的先验标准差，单位 rad/s（≈0.15 °/s） */
 #define GYRO_SIGMA_MIN       0.0010f  /* 传给 VQF 的零偏标准差下限，亦为启动校准结果的标准差，单位 rad/s（≈0.057 °/s），须 > 0 */
 
@@ -39,8 +39,10 @@
 #define VQF_MAG_DT 0.005f   /* 姿态滤波器的磁力计采样周期，单位 s，当前值对应 IST8310 200 Hz 连续输出。 */
 
 /* 磁力计硬铁偏移（uT，IST8310 原生系）与 3x3 轴对齐/软铁校准矩阵（m_body = S * (m_raw - b)）。
- * [E0 待上板验证与标定] 默认零偏移 + 单位阵；正式启用 9D 航向前须在实车确认 IST8310 相对 BMI088 的轴向映射，
- * 并由离线椭球拟合填入整车硬/软铁校准参数。 */
+ * [E1 几何/手性初值，E0 待实板标定]：
+ * - IST8310 原生寄存器为左手系（PX4/ArduPilot/Betaflight 一致实证 det = -1），且在 C 板上焊于主板背面（ADB，面朝下），
+ *   与正面朝上的 BMI088 叠加后：水平 (X, Y) 恢复右手同向旋转（仅差 0/90/180/270° 水平常量偏角），Z 轴反向；
+ * - 故先置 diag(1, 1, -1)（det = -1）修正 Z 轴倾角与手性；水平 90° 偏角（影响坡面倾角补偿）与整车硬/软铁偏移仍待实板标定。 */
 #define MAG_HARD_IRON_X     0.0f
 #define MAG_HARD_IRON_Y     0.0f
 #define MAG_HARD_IRON_Z     0.0f
@@ -52,7 +54,7 @@
 #define MAG_ALIGN_SOFT_12   0.0f
 #define MAG_ALIGN_SOFT_20   0.0f
 #define MAG_ALIGN_SOFT_21   0.0f
-#define MAG_ALIGN_SOFT_22   1.0f
+#define MAG_ALIGN_SOFT_22   -1.0f
 
 /* IMU 加热器配置。 */
 #define TEMP_TARGET_C               40.0f    /* 加热目标及预热稳定判断的目标温度，单位 °C */

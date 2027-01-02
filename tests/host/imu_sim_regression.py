@@ -525,6 +525,11 @@ typedef struct
     bool corrupt_wai;
     bool corrupt_verify_cntl1;
     uint32_t burst_reads;
+    ist8310_bus_state_t it_state;
+    uint8_t *it_buf;
+    uint16_t it_len;
+    uint8_t it_reg;
+    uint32_t abort_calls;
 } ist8310_silicon_t;
 
 static ist8310_silicon_t mag_chip;
@@ -635,6 +640,57 @@ bool ist8310_bus_write_reg(uint8_t reg, uint8_t val)
     return true;
 }
 
+bool ist8310_bus_read_regs_it(uint8_t reg, uint8_t *buf, uint16_t len)
+{
+    assert(mag_chip.rst_high);
+    assert(buf != NULL && len > 0U);
+    if (mag_chip.fail_next_bus)
+    {
+        mag_chip.fail_next_bus = false;
+        return false;
+    }
+    if (mag_chip.it_state != IST8310_BUS_IDLE)
+    {
+        return false;
+    }
+    mag_chip.it_reg = reg;
+    mag_chip.it_buf = buf;
+    mag_chip.it_len = len;
+    mag_chip.it_state = IST8310_BUS_BUSY;
+    return true;
+}
+
+ist8310_bus_state_t ist8310_bus_take_it_state(void)
+{
+    const ist8310_bus_state_t s = mag_chip.it_state;
+    if (s == IST8310_BUS_DONE || s == IST8310_BUS_ERROR)
+    {
+        mag_chip.it_state = IST8310_BUS_IDLE;
+    }
+    return s;
+}
+
+void ist8310_bus_abort_it(void)
+{
+    mag_chip.abort_calls++;
+    mag_chip.it_state = IST8310_BUS_IDLE;
+    mag_chip.it_buf = NULL;
+    mag_chip.it_len = 0U;
+}
+
+static void ist_sim_isr_complete(void)
+{
+    assert(mag_chip.it_state == IST8310_BUS_BUSY && mag_chip.it_buf != NULL);
+    assert(ist8310_bus_read_regs(mag_chip.it_reg, mag_chip.it_buf, mag_chip.it_len));
+    mag_chip.it_state = IST8310_BUS_DONE;
+}
+
+static void ist_sim_isr_error(void)
+{
+    assert(mag_chip.it_state == IST8310_BUS_BUSY);
+    mag_chip.it_state = IST8310_BUS_ERROR;
+}
+
 int main(void)
 {
     ist8310_sample_t s;
@@ -642,8 +698,11 @@ int main(void)
 
     /* 1. 未初始化前拒绝所有运行期接口 */
     assert(!ist8310_is_live());
+    assert(!ist8310_is_busy());
     assert(ist8310_drdy(&ready) == IST8310_ERR_NOT_READY);
     assert(ist8310_read_mag(&s) == IST8310_ERR_NOT_READY);
+    assert(ist8310_start_read_mag(0U) == IST8310_ERR_NOT_READY);
+    assert(ist8310_poll_mag(&s, 0U, 3U) == IST8310_ASYNC_IDLE);
     assert(ist8310_drdy(NULL) == IST8310_ERR_INVALID_ARG);
     assert(ist8310_read_mag(NULL) == IST8310_ERR_INVALID_ARG);
 
@@ -677,6 +736,40 @@ int main(void)
     mag_chip.fail_next_bus = true;
     assert(ist8310_read_mag(&s) == IST8310_ERR_BUS);
     assert(s.data[0] == 12.5f);
+
+    /* 4b. 运行期非阻塞中断状态机：正常异步完成 / 忙拒收 / 发起失败 / ISR错误 / 超时中止恢复(含tick回绕) */
+    mag_chip.raw_mag[0] = -150;
+    mag_chip.raw_mag[1] = 250;
+    mag_chip.raw_mag[2] = -32768;
+    assert(ist8310_start_read_mag(100U) == IST8310_OK && ist8310_is_busy());
+    assert(ist8310_start_read_mag(100U) == IST8310_ERR_BUSY);
+    assert(ist8310_poll_mag(&s, 101U, 3U) == IST8310_ASYNC_BUSY && ist8310_is_busy());
+    ist_sim_isr_complete();
+    assert(ist8310_poll_mag(&s, 101U, 3U) == IST8310_ASYNC_DONE && !ist8310_is_busy());
+    assert(s.saturated && fabsf(s.data[0] - (-45.0f)) < 1e-4f && fabsf(s.data[1] - 75.0f) < 1e-4f);
+    assert(ist8310_poll_mag(&s, 102U, 3U) == IST8310_ASYNC_IDLE);
+
+    /* 立即发起失败不卡死状态 */
+    mag_chip.fail_next_bus = true;
+    assert(ist8310_start_read_mag(105U) == IST8310_ERR_BUS && !ist8310_is_busy());
+
+    /* ISR 错误回调：不覆写旧样本且释放忙态 */
+    s.data[0] = 33.0f;
+    assert(ist8310_start_read_mag(110U) == IST8310_OK);
+    ist_sim_isr_error();
+    assert(ist8310_poll_mag(&s, 111U, 3U) == IST8310_ASYNC_ERROR && !ist8310_is_busy());
+    assert(s.data[0] == 33.0f);
+
+    /* 在途超时（含 uint32_t tick 回绕）：触发非阻塞 abort_it 并可正常恢复下一次读取 */
+    const uint32_t prev_aborts = mag_chip.abort_calls;
+    assert(ist8310_start_read_mag(UINT32_MAX - 1U) == IST8310_OK);
+    assert(ist8310_poll_mag(&s, 0U, 3U) == IST8310_ASYNC_BUSY);
+    assert(ist8310_poll_mag(&s, 1U, 3U) == IST8310_ASYNC_TIMEOUT && !ist8310_is_busy());
+    assert(mag_chip.abort_calls == prev_aborts + 1U);
+    mag_chip.raw_mag[0] = 10; mag_chip.raw_mag[1] = 20; mag_chip.raw_mag[2] = 30;
+    assert(ist8310_start_read_mag(5U) == IST8310_OK);
+    ist_sim_isr_complete();
+    assert(ist8310_poll_mag(&s, 6U, 3U) == IST8310_ASYNC_DONE && !s.saturated && fabsf(s.data[0] - 3.0f) < 1e-4f);
 
     /* 5. 故障注入：错误 WAI / 回读不匹配 / I2C 失败 */
     ist_power_on();
@@ -1456,6 +1549,7 @@ int main(void)
             subprocess.run([
                 "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-pie", "-no-pie",
+                f"-DINS_VQF_USE_9D={mag_en}U",
                 f"-DINS_MAG_ENABLE={mag_en}U",
                 "-I", str(drdy_dir),
                 "-I", str(ROOT / "user/control/imu"),

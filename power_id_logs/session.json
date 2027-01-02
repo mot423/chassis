@@ -1,7 +1,9 @@
 {
-  "rev": 2,
+  "rev": 30,
   "roles": {
-    "idle_194123.bin": "train"
+    "idle_200716.bin": "train",
+    "air_200749.bin": "train",
+    "torque_200835.bin": "train"
   },
   "options": {
     "source": "fdb",
@@ -12,10 +14,109 @@
   },
   "events": [
     {
-      "time": "19:41:35",
+      "time": "20:06:57",
       "actor": "UI",
-      "msg": "拉取 idle_194123.bin (1600帧, train)"
+      "msg": "彻底清理历史录包 (5 个 .bin)"
+    },
+    {
+      "time": "20:07:20",
+      "actor": "UI",
+      "msg": "拉取 idle_200716.bin (750帧, train)"
+    },
+    {
+      "time": "20:07:20",
+      "actor": "UI",
+      "msg": "拟合(fdb): K1=3.249 K2=0.87576 P0=6.10W Δt=+0ms RMSE=0.19W"
+    },
+    {
+      "time": "20:07:41",
+      "actor": "UI",
+      "msg": "写 RAM: ② 架空自动空转 K2 (6.4s)"
+    },
+    {
+      "time": "20:07:58",
+      "actor": "UI",
+      "msg": "拉取 air_200749.bin (1600帧, train)"
+    },
+    {
+      "time": "20:08:00",
+      "actor": "UI",
+      "msg": "拟合(fdb): K1=11.949 K2=0.00645 P0=6.12W Δt=-2ms RMSE=1.60W"
+    },
+    {
+      "time": "20:08:03",
+      "actor": "UI",
+      "msg": "写 RAM: ③ ARM 遥控大扭 (500Hz)"
+    },
+    {
+      "time": "20:08:45",
+      "actor": "UI",
+      "msg": "拉取 torque_200835.bin (1600帧, train)"
+    },
+    {
+      "time": "20:08:49",
+      "actor": "UI",
+      "msg": "拟合(fdb): K1=6.174 K2=0.00684 P0=6.52W Δt=+0ms RMSE=1.68W"
     }
   ],
-  "summary": null
+  "summary": {
+    "k1": 6.17350140454341,
+    "k2": 0.00683991364415348,
+    "p_no_load_w": 6.523337410274714,
+    "delay_ms": 0.0,
+    "lpf_tau_ms": 0.0,
+    "source": "fdb",
+    "cond_number": 1.97,
+    "coverage": {
+      "total_valid": 3950,
+      "quadrants": {
+        "static": {
+          "count": 2252,
+          "target": 80,
+          "ok": true,
+          "label": "静止空载 (P0)"
+        },
+        "air_spin": {
+          "count": 1425,
+          "target": 150,
+          "ok": true,
+          "label": "高速轻载空转 (K2)"
+        },
+        "high_torque": {
+          "count": 0,
+          "target": 120,
+          "ok": false,
+          "label": "低速大扭矩 (K1)"
+        },
+        "dynamic": {
+          "count": 5,
+          "target": 150,
+          "ok": false,
+          "label": "高动态功率 (延迟 Δt)",
+          "p_mech_std_w": 8.2
+        }
+      },
+      "score_pct": 51,
+      "advice": [
+        "缺少【低速大扭矩】样本：落地轻顶障碍物或原地起步，以解耦 K1。",
+        "缺少【高动态功率】样本：地面急加速/小陀螺，以精准识别 0x052 延迟 Δt 与滤波 τ。"
+      ]
+    },
+    "train_metrics": {
+      "n_samples": 3796,
+      "n_eff": 1326.6,
+      "lag1_rho": 0.482,
+      "bias_w": -0.067,
+      "rmse_w": 1.679,
+      "mae_w": 1.04,
+      "p95_abs_w": 3.896,
+      "p99_abs_w": 6.042,
+      "p95_under_w": 2.913,
+      "p99_under_w": 5.036,
+      "margin_p95": 1.1252,
+      "margin_p99": 1.1672,
+      "high_power_n": 560
+    },
+    "val_metrics": null
+  }
 }

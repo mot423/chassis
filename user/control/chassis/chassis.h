@@ -20,9 +20,8 @@ typedef enum
     CHASSIS_BEHAVIOR_STOP = 0,          /* 零目标、零 PID 输出 */
     CHASSIS_BEHAVIOR_DIRECT = 1,        /* 底盘系直控 */
     CHASSIS_BEHAVIOR_TRANSLATE = 2,     /* 世界系直控 */
-    CHASSIS_BEHAVIOR_SPIN_SLOW = 3,     /* 慢速小陀螺 */
-    CHASSIS_BEHAVIOR_SPIN_FAST = 4,     /* 快速小陀螺 */
-    CHASSIS_BEHAVIOR_SPIN_VARIABLE = 5, /* 变速小陀螺 */
+    CHASSIS_BEHAVIOR_SPIN = 3,          /* 普通小陀螺（单一配置角速度） */
+    CHASSIS_BEHAVIOR_SPIN_VARIABLE = 5, /* 变速小陀螺（独立角速度配置） */
     CHASSIS_BEHAVIOR_LAUNCH_RAMP = 6,   /* 单面对齐 */
     CHASSIS_BEHAVIOR_GIMBAL_FOLLOW = 7, /* 跟随云台 */
     CHASSIS_BEHAVIOR_HOLD = 8,          /* 四轮位置驻车 */

@@ -47,9 +47,11 @@ task_support = r'''
 #define BOARD_LED_GREEN 1U
 #define BOARD_LED_RED 2U
 #define WATCHDOG_TASK_PERIOD_MS 2U
-static bool leds[3], init_ok = true, refresh_ok = true;
+static bool leds[3], init_ok = true, refresh_ok = true, supercap_online;
 static unsigned init_calls, refresh_calls;
 static jmp_buf task_exit;
+typedef struct { bool online; } supercap_data_t;
+static void supercap_get_data(supercap_data_t *data) { data->online = supercap_online; }
 static bool watchdog_iwdg_init(void) { init_calls++; return init_ok; }
 static bool watchdog_iwdg_refresh(void) { refresh_calls++; return refresh_ok; }
 static void board_led_set(unsigned led, bool on) { assert(led < 3); leds[led] = on; }
@@ -80,15 +82,17 @@ int main(void)
     clock_tick = 2050; watchdog_control_feed(WATCH_IMU);
     clock_tick = 2100;
     assert(watchdog_is_expired(WATCH_REMOTE) && !watchdog_is_expired(WATCH_IMU));
-    watchdog_control_feed(WATCH_HOST); run_task_once();
+    supercap_online = false; run_task_once();
+    assert(!leds[BOARD_LED_BLUE] && leds[BOARD_LED_RED] && !leds[BOARD_LED_GREEN]);
+    supercap_online = true; run_task_once();
     assert(!leds[BOARD_LED_BLUE] && leds[BOARD_LED_RED] && leds[BOARD_LED_GREEN]);
-    puts("健康: 首次未喂、所有源临界超时、tick回绕、独立过期、重喂恢复、灯态通过");
+    puts("健康: 首次未喂、所有源临界超时、tick回绕、独立过期、重喂恢复、超电绿灯与灯态通过");
     /* 明确保留复现：只开监督任务即使关键任务已过期，也会刷新硬件狗。 */
     unsigned before = refresh_calls;
     clock_tick = 4000; run_task_once();
     assert(watchdog_is_expired(WATCH_IMU) && refresh_calls == before + 1);
     init_ok = false; refresh_ok = false; before = refresh_calls;
-    run_task_once(); assert(refresh_calls == before + 1 && init_calls == 3);
+    run_task_once(); assert(refresh_calls == before + 1 && init_calls == 4);
     puts("已知监督合同缺口复现: 所有源过期仍刷新IWDG；初始化/刷新失败被忽略");
     assert(!critical_depth);
 }

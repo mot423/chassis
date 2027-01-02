@@ -8,14 +8,14 @@
 #define CHASSIS_MOTOR_FIRST_ID            1U      /* 四电机控制组起始编号，当前为 1 */
 #define CHASSIS_MOTOR_COMMAND_ID          0x200U  /* 四轮电流指令标准帧标识 */
 #define CHASSIS_MOTOR_FEEDBACK_ID_BASE    0x201U  /* 首个电机反馈标准帧标识 */
-#define CHASSIS_LF_MOTOR_ID               2U      /* 左前轮电机编号，须按接线核对 */
-#define CHASSIS_LB_MOTOR_ID               3U      /* 左后轮电机编号，须按接线核对 */
-#define CHASSIS_RB_MOTOR_ID               4U      /* 右后轮电机编号，须按接线核对 */
-#define CHASSIS_RF_MOTOR_ID               1U      /* 右前轮电机编号，须按接线核对 */
-#define CHASSIS_LF_MOTOR_DIRECTION        1.0f    /* 左前轮方向，取 +1 或 -1，同步作用于反馈和指令，待实车核对 */
-#define CHASSIS_LB_MOTOR_DIRECTION        1.0f    /* 左后轮方向，取 +1 或 -1，同步作用于反馈和指令，待实车核对 */
-#define CHASSIS_RB_MOTOR_DIRECTION        1.0f    /* 右后轮方向，取 +1 或 -1，同步作用于反馈和指令，待实车核对 */
-#define CHASSIS_RF_MOTOR_DIRECTION        1.0f    /* 右前轮方向，取 +1 或 -1，同步作用于反馈和指令，待实车核对 */
+#define CHASSIS_LF_MOTOR_ID               3U      /* 左前轮电机编号，须按接线核对 */
+#define CHASSIS_LB_MOTOR_ID               2U      /* 左后轮电机编号，须按接线核对 */
+#define CHASSIS_RB_MOTOR_ID               1U      /* 右后轮电机编号，须按接线核对 */
+#define CHASSIS_RF_MOTOR_ID               4U      /* 右前轮电机编号，须按接线核对 */
+#define CHASSIS_LF_MOTOR_DIRECTION        -1.0f    /* 左前轮方向，取 +1 或 -1，同步作用于反馈和指令，待实车核对 */
+#define CHASSIS_LB_MOTOR_DIRECTION        -1.0f    /* 左后轮方向，取 +1 或 -1，同步作用于反馈和指令，待实车核对 */
+#define CHASSIS_RB_MOTOR_DIRECTION        -1.0f    /* 右后轮方向，取 +1 或 -1，同步作用于反馈和指令，待实车核对 */
+#define CHASSIS_RF_MOTOR_DIRECTION        -1.0f    /* 右前轮方向，取 +1 或 -1，同步作用于反馈和指令，待实车核对 */
 #define CHASSIS_MOTOR_FEEDBACK_TIMEOUT_MS 40U     /* 反馈超时，单位 ms；任一轮离线时四轮零输出 */
 
 /* 电机与电调规格：四个同型号、同减速比的 M3508 + C620。 */

@@ -21,7 +21,7 @@ Offset  Size   Field
 ### 4.2 `cmd_id = 0x1002` 上位机控制帧（上位机 → 底盘，`N = 23`，整帧 **33 B**，50～100 Hz）
 - **职责边界**：同时承载全自动底盘控制命令与云台上位机动作指令；采用单槽最新值覆盖（无队列）。
 - **门控与超时**：仅在遥控器切至 `CHASSIS_AUTO`（`s2=3, s1=2`）时由底盘采用；`Chassis_Task` 验证 `vx/vy/wz` 均有限后才刷新 `WATCH_NAV`（200 ms）。`gimbal_tar_angle` 与 `gimbal_pat_angle` 有限时同步更新 `0x313` 发送源。
-- **导航世界系速度**：`vx/vy` 为导航世界系（互补滤波 W 系 `ψ_WB`），`Chassis_Task` 按 `chassis_spin` 选择 `TRANSLATE`（0）或 `SPIN_FAST`（1），未完成 W 系对齐前底盘门控为 `STOP`；`chassis_spin=1` 时 `wz` 不采用，自转速度由底盘按 `CHASSIS_SPIN_FAST_RATIO` 配置产生。
+- **导航世界系速度**：`vx/vy` 为导航世界系（互补滤波 W 系 `ψ_WB`），`Chassis_Task` 按 `chassis_spin` 选择 `TRANSLATE`（0）或 `SPIN`（1），未完成 W 系对齐前底盘门控为 `STOP`；`chassis_spin=1` 时 `wz` 不采用，自转速度由底盘按单一配置 `CHASSIS_SPIN_SPEED_RAD_S` 产生。
 - **载荷布局**（帧头固定 `5A 17 02 10`，紧凑无填充）：
 
 | 偏移 | 类型 | 字段 | 校验/约束 |
@@ -31,7 +31,7 @@ Offset  Size   Field
 | `8..11` | `float` | `vx` | 导航世界系 x 速度（m/s，向前为正），须有限 |
 | `12..15` | `float` | `vy` | 导航世界系 y 速度（m/s，向左为正），须有限 |
 | `16..19` | `float` | `wz` | 底盘自转角速度（rad/s，逆时针为正），须有限；`chassis_spin=1` 时不采用 |
-| `20` | `uint8_t` | `chassis_spin` | 允许 `0/1`：`0` 按 `wz` 走导航世界系直控（`TRANSLATE`），`1` 走导航世界系快速小陀螺（`SPIN_FAST`） |
+| `20` | `uint8_t` | `chassis_spin` | 允许 `0/1`：`0` 按 `wz` 走导航世界系直控（`TRANSLATE`），`1` 走导航世界系变速小陀螺（`SPIN_VARIABLE`） |
 | `21` | `uint8_t` | `pitch_cmd` | 允许 `0..3`（`0` 升起、`1` 保持高位、`2` 降低、`3` 保持低位）；原值转发到 `0x313` byte0 |
 | `22` | `uint8_t` | `gimbal_model` | 允许 `0/1/2` |
 | `23..26` | `float` | `gimbal_tar_angle` | 云台目标角（rad，云台坐标系），须有限 |

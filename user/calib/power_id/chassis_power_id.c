@@ -48,15 +48,29 @@ typedef struct
     uint8_t mode_behavior;
 } window_accum_t;
 
+/* 自动标定与触发门限常量 */
+#define POWER_ID_AUTO_IDLE_SAMPLES      750U   /* 500 Hz × 750 = 1.5 s 静止 P0 自动录 */
+#define POWER_ID_AUTO_AIR_DECIMATION    2U     /* 250 Hz × 1600 = 6.4 s 架空自动扫速 K2 */
+#define POWER_ID_AUTO_AIR_MAX_MS        7500U  /* 自动空转硬超时上限，ms */
+#define POWER_ID_AUTO_AIR_TORQUE_SQ_MAX 4.0f   /* 疑似未架空落地高力矩门限，Nm² */
+#define POWER_ID_AUTO_AIR_TORQUE_CYCLES 50U    /* 连续超力矩熔断确认拍数（50 × 2 ms = 100 ms） */
+#define POWER_ID_AUTO_AIR_TEMP_MAX_C    75U    /* 自动空转电机温度熔断上限，℃ */
+#define POWER_ID_MOTION_TRIG_W_SQ       8.0f   /* 遥控 ARMED 自动触发轮速平方门限，(rad/s)² */
+#define POWER_ID_MOTION_TRIG_TAU_SQ     0.25f  /* 遥控 ARMED 自动触发力矩平方门限，Nm²（含顶墙大扭矩起步） */
+
 static window_accum_t window_accum;
 static bool id_initialized;
 static bool has_prev_cap_seq;
 static uint32_t prev_cap_seq;
 static uint32_t active_decimation = CHASSIS_POWER_ID_DECIMATION;
+static uint32_t target_samples = CHASSIS_POWER_ID_CAPACITY;
 static bool live_has_cap_seq;
 static uint32_t live_last_cap_seq;
 static uint32_t live_last_cap_rx_tick;
 static bool exit_requested;
+static bool air_sweep_active;
+static uint32_t air_sweep_start_tick;
+static uint32_t air_torque_streak;
 
 static uint32_t clamp_decimation(uint32_t value)
 {
@@ -73,11 +87,17 @@ static uint32_t clamp_decimation(uint32_t value)
 
 static void sync_ctrl_mirror(void)
 {
+    const uint32_t denom = (target_samples > 0U) ? target_samples : CHASSIS_POWER_ID_CAPACITY;
+    uint32_t pct = (chassis_power_id_log.header.count * 100U) / denom;
+    if (pct > 100U)
+    {
+        pct = 100U;
+    }
     chassis_power_id_ctrl.state = chassis_power_id_log.header.state;
     chassis_power_id_ctrl.count = chassis_power_id_log.header.count;
     chassis_power_id_ctrl.run_id = chassis_power_id_log.header.run_id;
     chassis_power_id_live.state = (uint8_t)chassis_power_id_log.header.state;
-    chassis_power_id_live.progress_pct = (chassis_power_id_log.header.count * 100U) / CHASSIS_POWER_ID_CAPACITY;
+    chassis_power_id_live.progress_pct = pct;
 }
 
 static void reset_window(void)
@@ -172,6 +192,13 @@ static void finish_recording(uint32_t tick)
     if (window_accum.cycles > 0U && chassis_power_id_log.header.count < CHASSIS_POWER_ID_CAPACITY)
     {
         flush_window();
+    }
+    air_sweep_active = false;
+    air_torque_streak = 0U;
+    if (chassis_power_id_ctrl.auto_status == (uint32_t)CHASSIS_POWER_ID_AUTO_RUNNING_P0
+        || chassis_power_id_ctrl.auto_status == (uint32_t)CHASSIS_POWER_ID_AUTO_RUNNING_AIR)
+    {
+        chassis_power_id_ctrl.auto_status = (uint32_t)CHASSIS_POWER_ID_AUTO_DONE_OK;
     }
     chassis_power_id_log.header.state = (uint32_t)CHASSIS_POWER_ID_DONE;
     chassis_power_id_log.header.stop_tick_ms = tick;
@@ -284,16 +311,22 @@ void chassis_power_id_init(float period_s)
         memset(&chassis_power_id_ctrl, 0, sizeof(chassis_power_id_ctrl));
         memset(&chassis_power_id_live, 0, sizeof(chassis_power_id_live));
         chassis_power_id_log.header.period_s = period_s;
-        chassis_power_id_ctrl.trigger_mode = (uint32_t)CHASSIS_POWER_ID_TRIG_AUTO_ACTIVE;
+        chassis_power_id_ctrl.trigger_mode = (uint32_t)CHASSIS_POWER_ID_TRIG_AUTO_MOTION;
         chassis_power_id_ctrl.decimation = CHASSIS_POWER_ID_DECIMATION;
         chassis_power_id_ctrl.preview_k1 = CHASSIS_POWER_K1;
         chassis_power_id_ctrl.preview_k2 = CHASSIS_POWER_K2;
         chassis_power_id_ctrl.preview_p0 = CHASSIS_POWER_NO_LOAD_W;
+        chassis_power_id_ctrl.auto_status = (uint32_t)CHASSIS_POWER_ID_AUTO_IDLE_STATE;
         chassis_power_id_ctrl.log_addr = (uintptr_t)&chassis_power_id_log;
         chassis_power_id_ctrl.log_size_bytes = (uint32_t)sizeof(chassis_power_id_log);
         live_has_cap_seq = false;
         exit_requested = false;
-        reset_log_for_state(CHASSIS_POWER_ID_ARMED, 0U, false);
+        air_sweep_active = false;
+        air_sweep_start_tick = 0U;
+        air_torque_streak = 0U;
+        target_samples = CHASSIS_POWER_ID_CAPACITY;
+        /* 上电默认停在 IDLE，避免未操作遥控器前开机 100 ms 盲录并冻结在 DONE。 */
+        reset_log_for_state(CHASSIS_POWER_ID_IDLE, 0U, false);
         id_initialized = true;
     }
     else
@@ -316,6 +349,74 @@ void chassis_power_id_note_missed(uint32_t missed_cycles)
 bool chassis_power_id_exit_requested(void)
 {
     return exit_requested;
+}
+
+void chassis_power_id_abort_auto(uint32_t tick, chassis_power_id_auto_status_t reason)
+{
+    if (!id_initialized)
+    {
+        return;
+    }
+    air_sweep_active = false;
+    air_torque_streak = 0U;
+    chassis_power_id_ctrl.auto_status = (uint32_t)reason;
+    if (chassis_power_id_log.header.state == (uint32_t)CHASSIS_POWER_ID_RECORDING)
+    {
+        finish_recording(tick);
+        chassis_power_id_ctrl.auto_status = (uint32_t)reason;
+    }
+}
+
+bool chassis_power_id_air_sweep_active(void)
+{
+    return air_sweep_active;
+}
+
+uint32_t chassis_power_id_air_sweep_start_tick(void)
+{
+    return air_sweep_start_tick;
+}
+
+/* 架空自动空转扫速曲线（约 6.35 s，对称正/反转低→中→高速平滑斜坡，受力对称不甩车）。 */
+float chassis_power_id_air_sweep_stick_wz(uint32_t elapsed_ms)
+{
+    typedef struct
+    {
+        uint32_t t_ms;
+        float val;
+    } sweep_knot_t;
+    static const sweep_knot_t knots[] = {
+        {    0U,  0.00f },
+        {  400U,  0.35f },
+        { 1000U,  0.35f },
+        { 1300U,  0.65f },
+        { 1900U,  0.65f },
+        { 2200U,  0.95f },
+        { 2800U,  0.95f },
+        { 3200U,  0.00f },
+        { 3600U, -0.35f },
+        { 4200U, -0.35f },
+        { 4500U, -0.65f },
+        { 5100U, -0.65f },
+        { 5400U, -0.95f },
+        { 6000U, -0.95f },
+        { 6350U,  0.00f },
+    };
+    const uint32_t n = (uint32_t)(sizeof(knots) / sizeof(knots[0]));
+    if (elapsed_ms >= knots[n - 1U].t_ms)
+    {
+        return 0.0f;
+    }
+    for (uint32_t i = 0U; i + 1U < n; i++)
+    {
+        if (elapsed_ms < knots[i + 1U].t_ms)
+        {
+            const uint32_t dt = knots[i + 1U].t_ms - knots[i].t_ms;
+            const float alpha = (dt > 0U) ? ((float)(elapsed_ms - knots[i].t_ms) / (float)dt) : 1.0f;
+            return knots[i].val + (knots[i + 1U].val - knots[i].val) * alpha;
+        }
+    }
+    return 0.0f;
 }
 
 void chassis_power_id_record(uint32_t tick, chassis_mode_t mode, chassis_behavior_t behavior,
@@ -385,15 +486,25 @@ void chassis_power_id_record(uint32_t tick, chassis_mode_t mode, chassis_behavio
         chassis_power_id_ctrl.cmd = (uint32_t)CHASSIS_POWER_ID_CMD_NONE;
         if (cmd == (uint32_t)CHASSIS_POWER_ID_CMD_START)
         {
+            air_sweep_active = false;
+            air_torque_streak = 0U;
+            target_samples = CHASSIS_POWER_ID_CAPACITY;
+            chassis_power_id_ctrl.auto_status = (uint32_t)CHASSIS_POWER_ID_AUTO_IDLE_STATE;
             reset_log_for_state(CHASSIS_POWER_ID_RECORDING, tick, true);
         }
         else if (cmd == (uint32_t)CHASSIS_POWER_ID_CMD_ARM)
         {
+            air_sweep_active = false;
+            air_torque_streak = 0U;
+            target_samples = CHASSIS_POWER_ID_CAPACITY;
+            chassis_power_id_ctrl.auto_status = (uint32_t)CHASSIS_POWER_ID_AUTO_IDLE_STATE;
             reset_log_for_state(CHASSIS_POWER_ID_ARMED, tick, false);
             return;
         }
         else if (cmd == (uint32_t)CHASSIS_POWER_ID_CMD_STOP)
         {
+            air_sweep_active = false;
+            air_torque_streak = 0U;
             if (chassis_power_id_log.header.state == (uint32_t)CHASSIS_POWER_ID_RECORDING)
             {
                 finish_recording(tick);
@@ -402,6 +513,8 @@ void chassis_power_id_record(uint32_t tick, chassis_mode_t mode, chassis_behavio
         }
         else if (cmd == (uint32_t)CHASSIS_POWER_ID_CMD_EXIT)
         {
+            air_sweep_active = false;
+            air_torque_streak = 0U;
             if (chassis_power_id_log.header.state == (uint32_t)CHASSIS_POWER_ID_RECORDING)
             {
                 finish_recording(tick);
@@ -409,17 +522,85 @@ void chassis_power_id_record(uint32_t tick, chassis_mode_t mode, chassis_behavio
             exit_requested = true;
             return;
         }
+        else if (cmd == (uint32_t)CHASSIS_POWER_ID_CMD_AUTO_IDLE)
+        {
+            air_sweep_active = false;
+            air_torque_streak = 0U;
+            chassis_power_id_ctrl.decimation = 1U;
+            target_samples = POWER_ID_AUTO_IDLE_SAMPLES;
+            chassis_power_id_ctrl.auto_status = (uint32_t)CHASSIS_POWER_ID_AUTO_RUNNING_P0;
+            reset_log_for_state(CHASSIS_POWER_ID_RECORDING, tick, true);
+        }
+        else if (cmd == (uint32_t)CHASSIS_POWER_ID_CMD_AUTO_AIR)
+        {
+            air_sweep_active = false;
+            air_torque_streak = 0U;
+            if (mode != CHASSIS_FREE_UNLIMITED)
+            {
+                chassis_power_id_ctrl.auto_status = (uint32_t)CHASSIS_POWER_ID_AUTO_ABORT_MODE;
+                return;
+            }
+            if (!all_motors_online || !feedback->supercap_online || !feedback->supercap_allow
+                || peak_temp_c >= POWER_ID_AUTO_AIR_TEMP_MAX_C)
+            {
+                chassis_power_id_ctrl.auto_status = (uint32_t)CHASSIS_POWER_ID_AUTO_ABORT_LINK;
+                return;
+            }
+            chassis_power_id_ctrl.decimation = POWER_ID_AUTO_AIR_DECIMATION;
+            target_samples = CHASSIS_POWER_ID_CAPACITY;
+            air_sweep_active = true;
+            air_sweep_start_tick = tick;
+            chassis_power_id_ctrl.auto_status = (uint32_t)CHASSIS_POWER_ID_AUTO_RUNNING_AIR;
+            reset_log_for_state(CHASSIS_POWER_ID_RECORDING, tick, true);
+        }
+    }
+
+    if (air_sweep_active)
+    {
+        if (mode != CHASSIS_FREE_UNLIMITED)
+        {
+            chassis_power_id_abort_auto(tick, CHASSIS_POWER_ID_AUTO_ABORT_MODE);
+            return;
+        }
+        if (!all_motors_online || !feedback->supercap_online || !feedback->supercap_allow
+            || peak_temp_c >= POWER_ID_AUTO_AIR_TEMP_MAX_C)
+        {
+            chassis_power_id_abort_auto(tick, CHASSIS_POWER_ID_AUTO_ABORT_LINK);
+            return;
+        }
+        if ((uint32_t)(tick - air_sweep_start_tick) > POWER_ID_AUTO_AIR_MAX_MS)
+        {
+            chassis_power_id_abort_auto(tick, CHASSIS_POWER_ID_AUTO_ABORT_TIMEOUT);
+            return;
+        }
+        if (fdb_sq > POWER_ID_AUTO_AIR_TORQUE_SQ_MAX)
+        {
+            if (++air_torque_streak >= POWER_ID_AUTO_AIR_TORQUE_CYCLES)
+            {
+                chassis_power_id_abort_auto(tick, CHASSIS_POWER_ID_AUTO_ABORT_TORQUE);
+                return;
+            }
+        }
+        else
+        {
+            air_torque_streak = 0U;
+        }
     }
 
     if (chassis_power_id_log.header.state == (uint32_t)CHASSIS_POWER_ID_ARMED)
     {
         const uint32_t trig = chassis_power_id_ctrl.trigger_mode;
-        const bool auto_trigger = (trig == (uint32_t)CHASSIS_POWER_ID_TRIG_AUTO_ACTIVE) && (mode != CHASSIS_STOP);
+        const bool motion_detected = (w_sq >= POWER_ID_MOTION_TRIG_W_SQ)
+            || (fdb_sq >= POWER_ID_MOTION_TRIG_TAU_SQ)
+            || (cmd_sq >= POWER_ID_MOTION_TRIG_TAU_SQ);
+        const bool auto_trigger = (trig == (uint32_t)CHASSIS_POWER_ID_TRIG_AUTO_MOTION)
+            && (mode != CHASSIS_STOP) && !zero_cmd_path && motion_detected;
         const bool immediate_trigger = (trig == (uint32_t)CHASSIS_POWER_ID_TRIG_IMMEDIATE);
         if (!auto_trigger && !immediate_trigger)
         {
             return;
         }
+        target_samples = CHASSIS_POWER_ID_CAPACITY;
         reset_log_for_state(CHASSIS_POWER_ID_RECORDING, tick, true);
     }
 
@@ -519,7 +700,8 @@ void chassis_power_id_record(uint32_t tick, chassis_mode_t mode, chassis_behavio
     if (window_accum.cycles >= active_decimation)
     {
         flush_window();
-        if (chassis_power_id_log.header.count >= CHASSIS_POWER_ID_CAPACITY)
+        if (chassis_power_id_log.header.count >= target_samples
+            || chassis_power_id_log.header.count >= CHASSIS_POWER_ID_CAPACITY)
         {
             finish_recording(tick);
             return;

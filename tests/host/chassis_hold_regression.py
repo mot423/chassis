@@ -16,6 +16,7 @@ support = base['support'].replace(
 start = support.index('void chassis_power_init(float period)')
 end = support.index('static struct { struct { int16_t ch1, ch2, ch3; } rc; } rc_data;', start)
 support = support[:start] + support[end:]
+support += '\n#if CHASSIS_POWER_ID_ENABLE != 0U\nstatic bool PowerId_TaskStart(float p) { (void)p; return true; }\nstatic void PowerId_ApplyCommand(uint32_t t, chassis_command_t *c) { (void)t; (void)c; }\n#endif\n'
 source = support + base['controller'] + base['functions']
 source += '\n#include "chassis_power.c"\n'
 source += base['tests'].replace('int main(void)', 'static void regression_main(void)')
@@ -52,6 +53,43 @@ static void assert_reset(void)
 }
 int main(void)
 {
+    /* 功率标定构建（CHASSIS_POWER_ID_ENABLE != 0U）下屏蔽自动驻车与失联驻车：
+     * FREE_UNLIMITED 静止保持 DIRECT 不锁轮，失联安全回退 STOP 零输出。 */
+#if CHASSIS_POWER_ID_ENABLE != 0U
+    {
+        assert(chassis_init(0.002f));
+        refresh_sources(600);
+        for (unsigned i = 0; i < 4; i++)
+        {
+            motor_state[i].has_feedback = true;
+            motor_state[i].raw.Angle = 10000;
+            motor_state[i].raw.MchanicalAngle = 0;
+            motor_state[i].raw.Speed = 0;
+            motor_state[i].raw.TorqueCurrent = 0;
+            motor_state[i].raw.temp = 30;
+            motor_directions[i] = 1;
+        }
+        chassis_command_t pc = {0};
+        chassis_diag_t diag;
+        actChassis = CHASSIS_FREE_UNLIMITED;
+        for (unsigned n = 0; n < auto_hold_confirm_limit + 10U; n++)
+        {
+            assert(chassis_update(&pc, clock_tick));
+            chassis_get_diag(&diag);
+            assert(diag.behavior == CHASSIS_BEHAVIOR_DIRECT && !hold_active && !auto_hold_active);
+        }
+        pc.remote_lost = true;
+        motor_state[0].raw.Angle += 1000;
+        assert(chassis_update(&pc, clock_tick) && zero_output() && !hold_active);
+        chassis_get_diag(&diag);
+        assert(diag.behavior == CHASSIS_BEHAVIOR_STOP && diag.zero_cmd_path);
+        puts("POWER-ID-NO-HOLD: CHASSIS_POWER_ID_ENABLE=1 时屏蔽自动驻车并令失联安全回退 STOP，通过");
+        (void)setup_hold;
+        (void)assert_reset;
+        (void)regression_main;
+        return 0;
+    }
+#endif
     chassis_command_t c = {.stick_x = 1, .nav_online = true, .nav_vx = 1,
         .nav_behavior = CHASSIS_BEHAVIOR_HOLD};
     setup_hold(&c);
@@ -168,8 +206,12 @@ int main(void)
     assert(chassis_update(&c, clock_tick) && zero_output());
     puts("HOLD: 零功率预算且 0～1 内无可行缩放时零输出，通过");
 
-    /* HOLD 位置环速率阻尼：零位置误差但存在轮速时，d_out = -CHASSIS_HOLD_KD * speed_rad_s 施加反向阻尼。 */
+    /* HOLD 位置环速率阻尼：零位置误差但存在轮速时，d_out = -kd * speed_rad_s 施加反向阻尼。 */
     setup_hold(&c);
+    if (hold_pid[0].kd == 0.0f)
+    {
+        hold_pid[0].kd = 0.2f;
+    }
     referee_fresh = false;
     assert(chassis_update(&c, clock_tick) && zero_output());
     motor_state[0].raw.Speed = 100;
@@ -271,11 +313,14 @@ with tempfile.TemporaryDirectory(prefix='sentry-chassis-hold-') as directory:
     (directory / 'cmsis_os2.h').write_text('/* 主机 RTOS 桩由测试源提供。 */\n')
     path.write_text(source)
     binary = directory / 'hold'
-    includes = ['user/control/chassis', 'user/control/heading', 'user/control/watchdog',
+    includes = ['user/calib', 'user/control/chassis', 'user/control/heading', 'user/control/watchdog',
                 'user/algorithm/pid', 'user/algorithm/qcp']
-    subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-pie', '-no-pie',
-                    '-I' + str(directory), *['-I' + str(ROOT / item) for item in includes], str(path),
-                    str(ROOT / 'user/algorithm/pid/pid.c'),
-                    str(ROOT / 'user/algorithm/qcp/qcp_solver.c'), '-lm', '-o', str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    for power_id_en in (0, 1):
+        bin_mode = directory / f'hold_{power_id_en}'
+        subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                        '-fsanitize=address,undefined', '-fno-pie', '-no-pie',
+                        f'-DCHASSIS_POWER_ID_ENABLE={power_id_en}U',
+                        '-I' + str(directory), *['-I' + str(ROOT / item) for item in includes], str(path),
+                        str(ROOT / 'user/algorithm/pid/pid.c'),
+                        str(ROOT / 'user/algorithm/qcp/qcp_solver.c'), '-lm', '-o', str(bin_mode)], check=True)
+        subprocess.run([str(bin_mode)], check=True)

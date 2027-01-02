@@ -75,17 +75,19 @@ __EMBERPROBE_BASE_CSS__
   </div>
 
   <div class="toolbar-actions" id="topActions">
-    <select id="selDecim" title="采样分频（下次 START/ARM 生效）" onchange="updateDecimSyncHint()">
+    <button id="btnStepP0" class="btn-ok" onclick="startWorkflowStep('idle')" title="① 一键自动录静止 P0（500 Hz × 1.5 s，无需动遥控，录满自动冻结并拉取）">① 自动P0</button>
+    <button id="btnStepAir" class="btn-ember" onclick="openAutoAirModal()" title="② 架空自动空转扫速 K2（须四轮离地且遥控 s2=1,s1=1 摇杆回中，250 Hz × 6.4 s，五重安全熔断）">② 自动空转</button>
+    <button id="btnStepTorque" onclick="startWorkflowStep('torque')" title="③ 进入 ARMED（500 Hz）：手控落地顶稳障碍物大扭矩，推杆瞬间自动开录">③ 大扭</button>
+    <button id="btnStepDyn" onclick="startWorkflowStep('dyn_train')" title="④ 进入 ARMED（500 Hz）：手控空旷地面急加速/急停/小陀螺，起速瞬间自动开录">④ 动态</button>
+    <button id="btnStepVal" onclick="startWorkflowStep('dyn_val')" title="⑤ 进入 ARMED（250 Hz · 6.4s）：手控变速小陀螺+平移加减速，留出验证">⑤ 验证</button>
+    <button id="btnCmdStop" onclick="sendCmd(3)" title="提前冻结当前录制到 DONE，并立即中止自动空转激励">冻结</button>
+    <span class="sep"></span>
+    <select id="selDecim" title="采样分频（高级覆盖，下次 ARM/START 生效）" onchange="updateDecimSyncHint()">
       <option value="1">500 Hz · 3.2s</option>
       <option value="2">250 Hz · 6.4s</option>
       <option value="5">100 Hz · 16s</option>
     </select>
-    <button id="btnApplyDecim" onclick="applyDecimation()" title="下发采样率到车端 RAM">下发</button>
-    <span class="sep"></span>
-    <button id="btnCmdStart" onclick="sendCmd(1)" title="立即录制（含急停，测静止空载 P0）">录 P0</button>
-    <button id="btnCmdArm" class="btn-ember" onclick="sendCmd(2)" title="清空并进入 ARMED，离开急停自动开录">ARM</button>
-    <button id="btnCmdStop" onclick="sendCmd(3)" title="提前冻结当前录制到 DONE">冻结</button>
-    <span class="sep"></span>
+    <button id="btnApplyDecim" onclick="applyDecimation()" title="手动下发采样率到车端 RAM">下发</button>
     <select id="selTag" title="录包工况标签" onchange="state.userPickedTag = true">
       <option value="idle">idle (静止)</option>
       <option value="air">air (空转)</option>
@@ -93,7 +95,10 @@ __EMBERPROBE_BASE_CSS__
       <option value="dyn_train" selected>dyn_train (训练)</option>
       <option value="dyn_val">dyn_val (验证)</option>
     </select>
-    <button class="btn-ok" id="btnPull" onclick="pullLog()" title="经 EmberProbe 无线切片拉取当前 CCMRAM 录包">拉取</button>
+    <label class="row" style="gap:3px;font-size:11px;color:var(--text);cursor:pointer;white-space:nowrap" title="检测到新批次录满进入 DONE 时自动无线拉包并重拟合">
+      <input type="checkbox" id="chkAutoPull" checked>自动拉取
+    </label>
+    <button class="btn-ok" id="btnPull" onclick="pullLog()" title="手动经 EmberProbe 无线切片拉取当前 CCMRAM 录包（自动防重复）">拉取</button>
     <span class="sep"></span>
     <button class="btn-ghost" id="btnAddWatches" onclick="addEmberWatches()" title="挂载实时功率变量到 EmberProbe 曲线">挂载曲线</button>
     <button class="btn-ghost" id="btnExportHtml" onclick="exportHtmlReport()" title="导出单文件离线报告并更新 DASHBOARD.md">保存报告</button>
@@ -343,7 +348,7 @@ __EMBERPROBE_BASE_CSS__
         <span class="sec-title"><span class="chev">▾</span><span class="led led-idle" id="pollLed"></span>LIVE WATCH</span>
         <span class="row" onclick="event.stopPropagation()">
           <label class="row" style="gap:3px;font-size:10.5px;font-weight:400;color:var(--muted);cursor:pointer">
-            <input type="checkbox" id="chkPoll" onchange="togglePoll()">轮询
+            <input type="checkbox" id="chkPoll" checked onchange="togglePoll()">轮询
           </label>
           <select id="selPollMs" style="height:19px;padding:0 3px;font-size:10px" onchange="if(document.getElementById('chkPoll').checked) togglePoll()">
             <option value="500">0.5s</option>
@@ -475,6 +480,28 @@ __EMBERPROBE_BASE_CSS__
   </div>
 </div>
 
+<!-- 架空自动空转 K2 安全确认弹窗 -->
+<div class="modal-bg" id="autoAirModal" onclick="if(event.target===this) closeAutoAirModal()">
+  <div class="modal" role="dialog" aria-modal="true" style="max-width:460px">
+    <div class="modal-hd">
+      <span style="font-size:12px;font-weight:600;color:var(--ember-hi)">② 架空自动空转扫速 K2 · 安全核对</span>
+      <button class="btn-ghost btn-mini" onclick="closeAutoAirModal()">✕</button>
+    </div>
+    <div class="modal-bd" style="font-size:11.5px;line-height:1.65;color:var(--text)">
+      <p style="margin:0 0 8px">板端将按平滑斜坡自动正/反转扫速 <b>6.4 s</b>（<code>250 Hz</code>）并自动归零停转、冻结入库。开始前请逐项确认：</p>
+      <ul style="margin:0 0 8px;padding-left:16px;color:var(--muted)">
+        <li><b>四轮已完全架空离地</b>，周围无杂物与人员触碰车轮；</li>
+        <li>遥控器已切至 <b style="color:var(--text-bright)">s2=1, s1=1（不限功率直控）</b>，且所有摇杆回中；</li>
+        <li><b>五重硬件熔断已激活</b>：随时切 <code>s2=2</code>、离开 <code>s2=1,s1=1</code>、轻拨任意摇杆接管、链路掉线/超温或检测到落地高力矩，都将<b>当拍立即归零停转并长鸣</b>。</li>
+      </ul>
+    </div>
+    <div class="modal-ft">
+      <button onclick="closeAutoAirModal()">取消</button>
+      <button class="btn-ember" onclick="confirmAutoAir()">已架空确认 · 开始自动空转</button>
+    </div>
+  </div>
+</div>
+
 <!-- 清空画布与历史录包确认弹窗 -->
 <div class="modal-bg" id="clearModal" onclick="if(event.target===this) closeClearModal()">
   <div class="modal" role="dialog" aria-modal="true" style="max-width:440px">
@@ -562,6 +589,11 @@ const state = {
   optionsDirty: false,
   userPickedTag: false,
   suggestedTag: null,
+  pulling: false,
+  baselineRunId: null,
+  expectNewCapture: false,
+  lastAutoPulledKey: null,
+  lastAutoAbortStatus: 0,
   layout: loadLayout(),
   conn: {
     status: "idle",
@@ -1168,6 +1200,18 @@ function updateDecimSyncHint() {
   btn.textContent = diff ? "下发*" : "下发";
 }
 
+const AUTO_STATUS_INFO = {
+  0: { text: "", level: "info" },
+  1: { text: "正在自动录静止 P0（1.5s，请保持车辆静止）...", level: "info" },
+  2: { text: "正在自动空转扫速 K2（6.4s，随时拨杆或切 s2=2 立即让权停转）...", level: "info" },
+  3: { text: "自动标定已完成并归零冻结", level: "ok" },
+  4: { text: "自动空转熔断：未处于不限功率直控（请保持遥控 s2=1, s1=1）", level: "err" },
+  5: { text: "自动空转熔断：检测到遥控失联或人工拨杆（已立即让权）", level: "warn" },
+  6: { text: "自动空转熔断：电机/超电离线、报错或电机超温（≥75°C）", level: "err" },
+  7: { text: "自动空转熔断：检测到高力矩堵转（疑似未架空落地，已停转保护）", level: "err" },
+  8: { text: "自动空转熔断：扫速超时（>7.5s），已强制归零停转", level: "err" }
+};
+
 function renderLive() {
   const L = state.live?.live;
   const C = state.live?.ctrl;
@@ -1191,15 +1235,18 @@ function renderLive() {
   const stNames = ["IDLE", "ARMED", "RECORDING", "DONE"];
   const st = Number(L.state ?? C?.state ?? 0);
   const cnt = Number(C?.count ?? 0);
+  const runId = Number(C?.run_id ?? 0);
+  const autoStatus = Number(C?.auto_status ?? 0);
   const pct = Number(L.progress_pct || 0);
   const stateCol = st === 2 ? "var(--ember-hi)" : (st === 3 ? "var(--ok)" : (st === 1 ? "var(--warn)" : "var(--muted)"));
-  document.getElementById("kpiState").innerHTML = `<span style="color:${stateCol};font-weight:600">${stNames[st] || st}</span>`;
+  const autoTag = autoStatus === 1 ? " · P0" : (autoStatus === 2 ? " · 空转" : (autoStatus >= 4 ? " · 熔断" : ""));
+  document.getElementById("kpiState").innerHTML = `<span style="color:${stateCol};font-weight:600">${stNames[st] || st}${autoTag}</span>`;
 
   const bar = document.getElementById("recProgress");
   bar.style.width = `${pct}%`;
-  bar.classList.toggle("ok", st === 3 && cnt > 0);
-  document.getElementById("gaugeLabel").textContent = `CCMRAM · #${C?.run_id ?? 0}`;
-  document.getElementById("gaugePct").textContent = `${pct}% (${cnt}/1600)`;
+  bar.classList.toggle("ok", st === 3 && cnt > 0 && autoStatus < 4);
+  document.getElementById("gaugeLabel").textContent = `CCMRAM · #${runId}`;
+  document.getElementById("gaugePct").textContent = `${pct}% (${cnt}帧)`;
   updatePowerWorkflowBar();
 
   const mcuDec = C?.decimation ? Number(C.decimation) : null;
@@ -1209,16 +1256,50 @@ function renderLive() {
   }
   updateDecimSyncHint();
 
-  document.getElementById("btnPull")?.classList.toggle("btn-pulse", st === 3 && cnt > 0);
-  document.getElementById("btnCmdStop")?.classList.toggle("btn-danger", st === 2);
+  const pullKey = `${runId}:${cnt}`;
+  const isNewDone = (st === 3 && cnt > 0 && runId > 0 && autoStatus < 4 && pullKey !== state.lastAutoPulledKey);
+  document.getElementById("btnPull")?.classList.toggle("btn-pulse", isNewDone);
+  document.getElementById("btnCmdStop")?.classList.toggle("btn-danger", st === 2 || autoStatus === 2);
 
+  const autoInfo = AUTO_STATUS_INFO[autoStatus] || AUTO_STATUS_INFO[0];
+  const autoLine = autoInfo.text
+    ? `<br><span style="color:${autoInfo.level === "err" ? "var(--err)" : (autoInfo.level === "warn" ? "var(--warn)" : (autoInfo.level === "ok" ? "var(--ok)" : "var(--ember-hi)"))}">${escapeHtml(autoInfo.text)}</span>`
+    : "";
   document.getElementById("liveSub").innerHTML =
     `Στ²=${Number(L.sum_tau_sq || 0).toFixed(2)} · Σω²=${Number(L.sum_w_sq || 0).toFixed(0)}<br>` +
-    `预览 K1=${Number(C?.preview_k1 || 0).toFixed(3)} · K2=${Number(C?.preview_k2 || 0).toExponential(2)} · P0=${Number(C?.preview_p0 || 0).toFixed(2)}W`;
+    `预览 K1=${Number(C?.preview_k1 || 0).toFixed(3)} · K2=${Number(C?.preview_k2 || 0).toExponential(2)} · P0=${Number(C?.preview_p0 || 0).toFixed(2)}W` +
+    autoLine;
 
   const pollLed = document.getElementById("pollLed");
   if (pollLed) pollLed.className = "led led-ok" + (state.pollTimer ? " led-pulse" : "");
   updatePipeline();
+
+  // 记录页面首次连接时的基准 run_id，避免开机/重连时把历史旧缓冲误当成新录包自动拉取
+  if (state.baselineRunId === null) {
+    state.baselineRunId = runId;
+  }
+
+  // 自动空转熔断即时告警
+  if (autoStatus >= 4 && autoStatus !== state.lastAutoAbortStatus) {
+    state.lastAutoAbortStatus = autoStatus;
+    state.expectNewCapture = false;
+    if (autoInfo.text) {
+      setToast("liveToast", autoInfo.text, autoInfo.level);
+      setStatusBar(autoInfo.text);
+    }
+  } else if (autoStatus < 4) {
+    state.lastAutoAbortStatus = 0;
+  }
+
+  // 新批次录满进入 DONE：若勾选「自动拉取」，则无感无线拉包并自动重拟合
+  const autoPullOn = Boolean(document.getElementById("chkAutoPull")?.checked);
+  const runAdvanced = runId > 0 && (state.expectNewCapture || (state.baselineRunId !== null && runId !== state.baselineRunId));
+  if (autoPullOn && !state.pulling && st === 3 && cnt > 0 && autoStatus < 4 && runAdvanced && state.lastAutoPulledKey !== pullKey) {
+    state.lastAutoPulledKey = pullKey;
+    state.baselineRunId = runId;
+    state.expectNewCapture = false;
+    pullLog({ auto: true });
+  }
 }
 
 async function pollLive(opts = {}) {
@@ -1333,11 +1414,12 @@ function closeConfirm() {
 
 async function submitConfirm(remember) {
   if (!state.pendingWrite) return;
-  const { assignments, label, confirmationId } = state.pendingWrite;
+  const { assignments, label, confirmationId, onSuccess } = state.pendingWrite;
   closeConfirm();
   try {
     setToast("liveToast", "写入并回读中...", "info");
     await api("/api/write", { method: "POST", body: JSON.stringify({ assignments, label, actor: "UI", confirmationId, remember }) });
+    if (typeof onSuccess === "function") onSuccess();
     setToast("liveToast", `已写入: ${label}`, "ok");
     setStatusBar(`RAM 已写入: ${label}`);
     setTimeout(pollLive, 250);
@@ -1346,10 +1428,75 @@ async function submitConfirm(remember) {
   }
 }
 
-async function sendCmd(cmd) {
-  const names = { 1: "录 P0 (START)", 2: "ARM 就绪", 3: "冻结 (STOP)" };
+async function writeVarsWithConfirmHook(assignments, label = "", onSuccess = null) {
+  const res = await api("/api/write", { method: "POST", body: JSON.stringify({ assignments, actor: "UI", label }) });
+  if (res.confirmationRequired) {
+    state.pendingWrite = { assignments, label, confirmationId: res.confirmationId, onSuccess };
+    renderConfirmPlanTable(res.plan || res, assignments);
+    document.getElementById("confirmBody").textContent = JSON.stringify(res.plan || res, null, 2);
+    document.getElementById("confirmModal").style.display = "flex";
+    return null;
+  }
+  if (typeof onSuccess === "function") onSuccess();
+  return res;
+}
+
+function openAutoAirModal() {
+  document.getElementById("autoAirModal").style.display = "flex";
+}
+
+function closeAutoAirModal() {
+  document.getElementById("autoAirModal").style.display = "none";
+}
+
+async function confirmAutoAir() {
+  closeAutoAirModal();
+  await startWorkflowStep("air");
+}
+
+async function startWorkflowStep(step) {
+  const cfg = {
+    idle: { tag: "idle", decim: 1, cmd: 5, label: "① 自动录静止 P0 (1.5s)", hint: "已启动静止 P0 自动录制（1.5s），录满将自动冻结并拉取..." },
+    air: { tag: "air", decim: 2, cmd: 6, label: "② 架空自动空转 K2 (6.4s)", hint: "已启动架空自动空转扫速（6.4s），随时拨杆或切 s2=2 立即让权..." },
+    torque: { tag: "torque", decim: 1, cmd: 2, label: "③ ARM 遥控大扭 (500Hz)", hint: "已就绪 ARMED：请拿起遥控器推杆顶障碍物大扭矩，起力瞬间自动开录（无需切 s2=2）" },
+    dyn_train: { tag: "dyn_train", decim: 1, cmd: 2, label: "④ ARM 遥控动态 (500Hz)", hint: "已就绪 ARMED：请拿起遥控器急加速/急停/小陀螺，起速瞬间自动开录" },
+    dyn_val: { tag: "dyn_val", decim: 2, cmd: 2, label: "⑤ ARM 留出验证 (250Hz·6.4s)", hint: "已就绪 ARMED：请遥控变速小陀螺+平移加减速，起速瞬间自动开录 6.4s" }
+  }[step];
+  if (!cfg) return;
+
+  document.getElementById("selTag").value = cfg.tag;
+  document.getElementById("selDecim").value = String(cfg.decim);
+  state.userPickedTag = true;
+
+  const assign = {};
+  if (cfg.cmd === 2) assign["chassis_power_id_ctrl.decimation"] = cfg.decim;
+  assign["chassis_power_id_ctrl.cmd"] = cfg.cmd;
+
+  const onOk = () => {
+    state.expectNewCapture = true;
+    state.lastAutoAbortStatus = 0;
+    if (cfg.cmd === 2) {
+      state.lastMcuDecimation = cfg.decim;
+      updateDecimSyncHint();
+    }
+    setToast("liveToast", cfg.hint, "ok");
+    setStatusBar(cfg.hint);
+  };
   try {
-    const r = await writeVarsWithConfirm({ "chassis_power_id_ctrl.cmd": cmd }, names[cmd] || `cmd=${cmd}`);
+    const r = await writeVarsWithConfirmHook(assign, cfg.label, onOk);
+    if (r) setTimeout(pollLive, 250);
+  } catch (e) {
+    setToast("liveToast", `${cfg.label} 失败: ${e.message}`, "err");
+  }
+}
+
+async function sendCmd(cmd) {
+  const names = { 1: "立即录制 (START)", 2: "ARM 就绪", 3: "冻结/中止自动激励 (STOP)", 5: "自动录 P0", 6: "自动空转 K2" };
+  try {
+    const r = await writeVarsWithConfirmHook({ "chassis_power_id_ctrl.cmd": cmd }, names[cmd] || `cmd=${cmd}`, () => {
+      if (cmd === 1 || cmd === 2 || cmd === 5 || cmd === 6) state.expectNewCapture = true;
+      else if (cmd === 3) state.expectNewCapture = false;
+    });
     if (r) {
       setToast("liveToast", `已下发 ${names[cmd] || cmd}`, "ok");
       setStatusBar(`已下发: ${names[cmd] || cmd}`);
@@ -1381,17 +1528,20 @@ async function addEmberWatches() {
   } catch (e) { setToast("liveToast", "挂载失败: " + e.message, "err"); }
 }
 
-async function pullLog() {
+async function pullLog(opts = {}) {
+  if (state.pulling) return;
+  const auto = Boolean(opts.auto);
   const tag = document.getElementById("selTag").value;
   const btn = document.getElementById("btnPull");
   const wrap = document.getElementById("pullProgWrap");
   const bar = document.getElementById("pullProgBar");
+  state.pulling = true;
   btn.disabled = true;
   wrap.classList.remove("hidden");
   bar.style.width = "6%";
-  setToast("liveToast", `拉取 ${tag} 中...`, "info");
+  setToast("liveToast", `${auto ? "自动" : ""}拉取 ${tag} 中...`, "info");
   try {
-    const start = await api("/api/pull", { method: "POST", body: JSON.stringify({ tag, auto_fit: true }) });
+    const start = await api("/api/pull", { method: "POST", body: JSON.stringify({ tag, auto_fit: true, force: Boolean(opts.force) }) });
     const jobId = start.jobId;
     while (true) {
       await new Promise(r => setTimeout(r, 380));
@@ -1408,18 +1558,32 @@ async function pullLog() {
           throw err;
         }
         bar.style.width = "100%";
+        if (state.live?.ctrl) {
+          state.lastAutoPulledKey = `${Number(state.live.ctrl.run_id ?? 0)}:${Number(state.live.ctrl.count ?? 0)}`;
+          state.baselineRunId = Number(state.live.ctrl.run_id ?? 0);
+        }
         state.userPickedTag = false;
         await syncFromServer(true);
         if (!st.fitted && state.runs.length) await runFit();
-        setToast("liveToast", `已入库: ${st.file || tag}`, "ok");
+        setToast("liveToast", `已入库并重拟合: ${st.file || tag}`, "ok");
+        setStatusBar(`已入库: ${st.file || tag}`);
         break;
       }
     }
   } catch (e) {
     const info = formatErrorHint(e);
-    setToast("liveToast", `拉取失败 [${info.code}]: ${info.msg}${info.hint ? " · " + info.hint : ""}`, "err");
-    setStatusBar(`拉取失败 [${info.code}]: ${info.msg}`);
+    if (info.code === "PWID_DUPLICATE_RUN") {
+      if (state.live?.ctrl) {
+        state.lastAutoPulledKey = `${Number(state.live.ctrl.run_id ?? 0)}:${Number(state.live.ctrl.count ?? 0)}`;
+      }
+      setToast("liveToast", info.msg, "warn");
+      setStatusBar(info.msg);
+    } else {
+      setToast("liveToast", `拉取失败 [${info.code}]: ${info.msg}${info.hint ? " · " + info.hint : ""}`, "err");
+      setStatusBar(`拉取失败 [${info.code}]: ${info.msg}`);
+    }
   } finally {
+    state.pulling = false;
     btn.disabled = false;
     setTimeout(() => wrap.classList.add("hidden"), 900);
   }
@@ -1723,9 +1887,11 @@ function updatePowerWorkflowBar() {
   if (!bar || !lbl || !pctEl) return;
 
   if (st === 2) {
+    const autoSt = Number(state.live?.ctrl?.auto_status ?? 0);
+    const modeTxt = autoSt === 1 ? "自动录静止 P0" : (autoSt === 2 ? "架空自动空转扫速 K2" : "高速录制 CCMRAM");
     bar.style.width = `${Math.max(0, Math.min(100, recPct))}%`;
     bar.className = "wf-prog-bar";
-    lbl.textContent = `正在高速录制 CCMRAM（第 ${state.live?.ctrl?.run_id ?? 0} 组 · 录满后自动冻结并蜂鸣 3 声）`;
+    lbl.textContent = `${modeTxt}（第 ${state.live?.ctrl?.run_id ?? 0} 组 · 录满自动冻结并蜂鸣 3 声）`;
     pctEl.textContent = `录制 ${recPct}%`;
   } else {
     const p = Math.round(Math.max(0, Math.min(100, totalPct)));
@@ -1733,7 +1899,7 @@ function updatePowerWorkflowBar() {
     bar.className = "wf-prog-bar" + (doneCnt >= 5 ? " ok" : "");
     lbl.textContent = doneCnt >= 5
       ? `5/5 工况全部就绪（cond=${F?.cond_number ?? "--"}，可实车在线预览并回填宏）`
-      : (st === 1 ? `已就绪 ARMED（已完成 ${doneCnt}/5 组，拨离急停自动开录）` : `底盘功率标定进度（已完成 ${doneCnt}/5 组）`);
+      : (st === 1 ? `已就绪 ARMED（已完成 ${doneCnt}/5 组，推摇杆/起速瞬间自动开录，无需切急停）` : `底盘功率标定进度（已完成 ${doneCnt}/5 组）`);
     pctEl.textContent = `${p}% (${doneCnt}/5)`;
   }
 }
@@ -2594,7 +2760,8 @@ document.getElementById("cvHist").addEventListener("mousemove", (ev) => {
 window.addEventListener("keydown", (ev) => {
   const tag = (ev.target?.tagName || "").toUpperCase();
   if (ev.key === "Escape") {
-    if (document.getElementById("clearModal")?.style.display === "flex") closeClearModal();
+    if (document.getElementById("autoAirModal")?.style.display === "flex") closeAutoAirModal();
+    else if (document.getElementById("clearModal")?.style.display === "flex") closeClearModal();
     else if (document.getElementById("confirmModal").style.display === "flex") closeConfirm();
     else if (state.scope.frozen) toggleFreeze(false);
     return;
@@ -2648,7 +2815,7 @@ window.addEventListener("resize", () => {
   } else {
     await syncFromServer(true);
     if (state.runs.length && !state.fit) await runFit();
-    pollLive();
+    togglePoll();
     state.syncTimer = setInterval(() => syncFromServer(false), 1200);
   }
 })();
@@ -3215,7 +3382,19 @@ class StudioContext:
             rev = self.rev
         return {"ok": True, "deletedBins": deleted_bins, "rev": rev}
 
-    def start_pull(self, tag: str, actor: str = "UI", auto_fit: bool = True) -> str:
+    def _existing_run_signatures(self) -> dict[tuple[int, int, int, int], str]:
+        sigs: dict[tuple[int, int, int, int], str] = {}
+        for path in sorted(self.log_dir.glob("*.bin")):
+            try:
+                run = pid_tool.load_dump(path)
+                h = run.header
+                if h.run_id > 0 and h.count > 0:
+                    sigs[(int(h.run_id), int(h.start_tick_ms), int(h.stop_tick_ms), int(h.count))] = path.name
+            except Exception:
+                continue
+        return sigs
+
+    def start_pull(self, tag: str, actor: str = "UI", auto_fit: bool = True, force: bool = False) -> str:
         safe_tag = "".join(ch for ch in tag if ch.isalnum() or ch in ("_", "-")) or "capture"
         stamp = datetime.now().strftime("%H%M%S")
         out_path = self.log_dir / f"{safe_tag}_{stamp}.bin"
@@ -3236,8 +3415,33 @@ class StudioContext:
                 with self.lock:
                     self.jobs[job_id].update({"done": done, "total": total, "message": msg})
 
+            def validate_header(hdr: pid_tool.PowerIdHeader) -> None:
+                if force:
+                    return
+                sig = (int(hdr.run_id), int(hdr.start_tick_ms), int(hdr.stop_tick_ms), int(hdr.count))
+                existing = self._existing_run_signatures()
+                dup_name = existing.get(sig)
+                if dup_name is not None:
+                    raise ep.EmberProbeError(
+                        f"当前 CCMRAM 仍是已拉取过的第 #{hdr.run_id} 组（与 {dup_name} 完全一致），请先触发下一组录制",
+                        {
+                            "ok": False,
+                            "type": "diagnostic",
+                            "error": {
+                                "code": "PWID_DUPLICATE_RUN",
+                                "message": f"Duplicate CCMRAM run #{hdr.run_id} matches {dup_name}",
+                                "likelyCause": f"CCMRAM 缓冲未更新，仍保存着已入库的 {dup_name}。",
+                                "suggestedActions": [
+                                    "点击顶部「① 自动P0」「② 自动空转」或「③~⑤」开始下一组录制。",
+                                    "待录制进入 DONE 并蜂鸣 3 声后再拉取。",
+                                ],
+                                "retryable": False,
+                            },
+                        },
+                    )
+
             try:
-                _, run = ep.pull_ccmr_log(out_path, progress_cb=on_prog)
+                _, run = ep.pull_ccmr_log(out_path, progress_cb=on_prog, header_validator=validate_header)
                 role = "val" if "val" in safe_tag else "train"
                 with self.lock:
                     self.last_roles[out_path.name] = role
@@ -3383,6 +3587,7 @@ def make_handler(ctx: StudioContext):
                         str(body.get("tag", "capture")),
                         actor=str(body.get("actor", "UI")),
                         auto_fit=bool(body.get("auto_fit", True)),
+                        force=bool(body.get("force", False)),
                     )
                     self._send_json({"jobId": job_id})
                 elif path == "/api/save-report":

@@ -51,10 +51,15 @@ static uint32_t clock_tick;
 static unsigned critical_depth;
 
 static uint32_t osKernelGetTickCount(void) { return clock_tick; }
+static int32_t kernel_lock_depth;
+static int32_t osKernelLock(void) { return kernel_lock_depth++; }
+static int32_t osKernelRestoreLock(int32_t lock) { kernel_lock_depth = lock; return lock; }
 static void taskENTER_CRITICAL(void) { critical_depth++; }
 static void taskEXIT_CRITICAL(void) { assert(critical_depth > 0U); critical_depth--; }
 static UBaseType_t taskENTER_CRITICAL_FROM_ISR(void) { critical_depth++; return 0U; }
 static void taskEXIT_CRITICAL_FROM_ISR(UBaseType_t m) { (void)m; assert(critical_depth > 0U); critical_depth--; }
+
+volatile chassis_mode_t actChassis = CHASSIS_STOP;
 
 static const float motor_directions[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 static struct {
@@ -69,8 +74,23 @@ static uint32_t send_seq;
 #include "super_capacitor.c"
 #include "chassis_power_id.c"
 
-/* 提取真实 chassis_port_get_snapshot 实现（与 PowerId_Task 完全同源） */
+/* 提取真实 chassis_port_get_snapshot 与 PowerId_ApplyCommand 实现 */
 __CHASSIS_PORT_SNAPSHOT__
+
+#define POWER_ID_STICK_DEADZONE   0.03f
+#define POWER_ID_AUTO_AIR_HARD_MS 7500U
+typedef struct
+{
+    bool sweep_active;
+    uint32_t sweep_start_tick;
+    bool op_remote_lost;
+    bool op_stick_active;
+    uint32_t pending_abort_reason;
+    uint32_t pending_abort_tick;
+} power_id_bridge_t;
+static power_id_bridge_t power_id_bridge = { .op_remote_lost = true };
+
+__POWER_ID_APPLY_COMMAND__
 
 static void build_power_id_input(const float cmd_raw[4], chassis_power_id_input_t *out)
 {
@@ -165,7 +185,7 @@ static void run_synthetic_capture(const char *out_path, int scenario, uint32_t s
     else
     {
         chassis_power_id_ctrl.cmd = CHASSIS_POWER_ID_CMD_ARM;
-        /* 先在 STOP 下跑 5 拍确认不会误触发 */
+        /* 先在 FREE_UNLIMITED 静止下跑 5 拍确认不会误触发（必须等到真正起速/出力才开录！） */
         for (int k = 0; k < 5; k++)
         {
             float z[4] = {0};
@@ -175,7 +195,7 @@ static void run_synthetic_capture(const char *out_path, int scenario, uint32_t s
             supercap_update_status(frame);
             set_motors(z, z, 36U, 1U);
             build_power_id_input(z, &inp);
-            chassis_power_id_record(clock_tick, CHASSIS_STOP, CHASSIS_BEHAVIOR_STOP, false, true, &inp, z);
+            chassis_power_id_record(clock_tick, CHASSIS_FREE_UNLIMITED, CHASSIS_BEHAVIOR_DIRECT, true, false, &inp, z);
             assert(chassis_power_id_ctrl.state == CHASSIS_POWER_ID_ARMED);
             assert(chassis_power_id_ctrl.count == 0U);
             clock_tick += 2U;
@@ -235,7 +255,7 @@ static void run_synthetic_capture(const char *out_path, int scenario, uint32_t s
             float w = 12.0f + 8.0f * sinf(7.5f * t + 0.7f);
             float tau = 1.0f + 0.9f * sinf(11.0f * t + 0.3f);
             mode = CHASSIS_SPIN;
-            beh = CHASSIS_BEHAVIOR_SPIN_FAST;
+            beh = CHASSIS_BEHAVIOR_SPIN;
             for (int i = 0; i < 4; i++) { omega[i] = w; tau_fdb[i] = tau; }
         }
 
@@ -306,9 +326,27 @@ int main(int argc, char **argv)
 {
     assert(argc == 5);
     chassis_power_id_init(0.002f);
-    assert(chassis_power_id_ctrl.state == CHASSIS_POWER_ID_ARMED);
+    /* 上电默认停在 IDLE，不会在开机 100 ms 未操作时自动盲录！ */
+    assert(chassis_power_id_ctrl.state == CHASSIS_POWER_ID_IDLE);
     assert(chassis_power_id_ctrl.log_addr == (uintptr_t)&chassis_power_id_log);
     assert(chassis_power_id_ctrl.log_size_bytes == sizeof(chassis_power_id_log));
+    {
+        clock_tick = 100U;
+        float z[4] = {0};
+        uint8_t frame[8];
+        encode_supercap(frame, 0xC0U, 6.8f, 6.8f, 150U, 220U);
+        supercap_update_status(frame);
+        set_motors(z, z, 35U, 1U);
+        chassis_power_id_input_t inp;
+        build_power_id_input(z, &inp);
+        for (int k = 0; k < 10; k++)
+        {
+            chassis_power_id_record(clock_tick, CHASSIS_FREE, CHASSIS_BEHAVIOR_DIRECT, false, false, &inp, z);
+            assert(chassis_power_id_ctrl.state == CHASSIS_POWER_ID_IDLE);
+            assert(chassis_power_id_ctrl.count == 0U);
+            clock_tick += 2U;
+        }
+    }
 
     run_synthetic_capture(argv[1], 0, 1000U);
     run_synthetic_capture(argv[2], 1, 20000U);
@@ -344,6 +382,124 @@ int main(int argc, char **argv)
     assert(chassis_power_id_log.header.count == 1U);
     assert(fabsf(chassis_power_id_live.p_err_w) < 0.25f);
 
+    /* 验证 CMD_AUTO_IDLE：自动录满 750 帧（1.5s @ 500Hz）冻结并置 AUTO_DONE_OK */
+    {
+        float z[4] = {0};
+        uint8_t frame[8];
+        encode_supercap(frame, 0xC0U, 6.8f, 6.8f, 150U, 220U);
+        supercap_update_status(frame);
+        set_motors(z, z, 36U, 1U);
+        chassis_power_id_ctrl.cmd = CHASSIS_POWER_ID_CMD_AUTO_IDLE;
+        for (int k = 0; k < 750; k++)
+        {
+            chassis_power_id_input_t inp;
+            set_motors(z, z, 36U, 1U);
+            supercap_update_status(frame);
+            build_power_id_input(z, &inp);
+            chassis_power_id_record(clock_tick, CHASSIS_STOP, CHASSIS_BEHAVIOR_STOP, false, true, &inp, z);
+            clock_tick += 2U;
+        }
+        assert(chassis_power_id_ctrl.state == CHASSIS_POWER_ID_DONE);
+        assert(chassis_power_id_ctrl.count == 750U);
+        assert(chassis_power_id_ctrl.decimation == 1U);
+        assert(chassis_power_id_ctrl.auto_status == CHASSIS_POWER_ID_AUTO_DONE_OK);
+        assert(chassis_power_id_live.progress_pct == 100U);
+    }
+
+    /* 验证 CMD_AUTO_AIR 扫速曲线与五重安全熔断（模式/摇杆接管/落地高力矩/链路超温/超时） */
+    {
+        assert(fabsf(chassis_power_id_air_sweep_stick_wz(0U)) < 1e-6f);
+        assert(fabsf(chassis_power_id_air_sweep_stick_wz(700U) - 0.35f) < 1e-5f);
+        assert(fabsf(chassis_power_id_air_sweep_stick_wz(2500U) - 0.95f) < 1e-5f);
+        assert(fabsf(chassis_power_id_air_sweep_stick_wz(3200U)) < 1e-6f);
+        assert(fabsf(chassis_power_id_air_sweep_stick_wz(5700U) + 0.95f) < 1e-5f);
+        assert(fabsf(chassis_power_id_air_sweep_stick_wz(6400U)) < 1e-6f);
+
+        float z[4] = {0};
+        uint8_t frame[8];
+        encode_supercap(frame, 0xC0U, 8.0f, 8.0f, 150U, 220U);
+        supercap_update_status(frame);
+        set_motors(z, z, 40U, 1U);
+        chassis_power_id_input_t inp;
+        build_power_id_input(z, &inp);
+
+        /* 1) 非 FREE_UNLIMITED 拒收 -> AUTO_ABORT_MODE */
+        chassis_power_id_ctrl.cmd = CHASSIS_POWER_ID_CMD_AUTO_AIR;
+        chassis_power_id_record(clock_tick, CHASSIS_FREE, CHASSIS_BEHAVIOR_DIRECT, false, false, &inp, z);
+        assert(!chassis_power_id_air_sweep_active());
+        assert(chassis_power_id_ctrl.auto_status == CHASSIS_POWER_ID_AUTO_ABORT_MODE);
+
+        /* 2) FREE_UNLIMITED 启动成功 + 连续 50 拍高力矩疑似落地 -> AUTO_ABORT_TORQUE */
+        chassis_power_id_ctrl.cmd = CHASSIS_POWER_ID_CMD_AUTO_AIR;
+        chassis_power_id_record(clock_tick, CHASSIS_FREE_UNLIMITED, CHASSIS_BEHAVIOR_DIRECT, true, false, &inp, z);
+        assert(chassis_power_id_air_sweep_active());
+        assert(chassis_power_id_ctrl.decimation == 2U);
+        assert(chassis_power_id_ctrl.auto_status == CHASSIS_POWER_ID_AUTO_RUNNING_AIR);
+        float stall_tau[4] = {1.2f, 1.2f, 1.2f, 1.2f}; /* sum(tau^2) = 5.76 > 4.0 */
+        for (int k = 0; k < 55; k++)
+        {
+            clock_tick += 2U;
+            supercap_update_status(frame);
+            set_motors(z, stall_tau, 40U, 1U);
+            build_power_id_input(z, &inp);
+            chassis_power_id_record(clock_tick, CHASSIS_FREE_UNLIMITED, CHASSIS_BEHAVIOR_DIRECT, true, false, &inp, z);
+        }
+        assert(!chassis_power_id_air_sweep_active());
+        assert(chassis_power_id_ctrl.state == CHASSIS_POWER_ID_DONE);
+        assert(chassis_power_id_ctrl.auto_status == CHASSIS_POWER_ID_AUTO_ABORT_TORQUE);
+
+        /* 3) 电机超温 >= 75 C 立即熔断 -> AUTO_ABORT_LINK */
+        clock_tick += 2U;
+        supercap_update_status(frame);
+        set_motors(z, z, 40U, 1U);
+        build_power_id_input(z, &inp);
+        chassis_power_id_ctrl.cmd = CHASSIS_POWER_ID_CMD_AUTO_AIR;
+        chassis_power_id_record(clock_tick, CHASSIS_FREE_UNLIMITED, CHASSIS_BEHAVIOR_DIRECT, true, false, &inp, z);
+        assert(chassis_power_id_air_sweep_active());
+        clock_tick += 2U;
+        supercap_update_status(frame);
+        set_motors(z, z, 75U, 1U);
+        build_power_id_input(z, &inp);
+        chassis_power_id_record(clock_tick, CHASSIS_FREE_UNLIMITED, CHASSIS_BEHAVIOR_DIRECT, true, false, &inp, z);
+        assert(!chassis_power_id_air_sweep_active());
+        assert(chassis_power_id_ctrl.auto_status == CHASSIS_POWER_ID_AUTO_ABORT_LINK);
+
+        /* 4) PowerId_ApplyCommand 正常注入、人工拨杆即刻让权、切档熔断、超时归零 */
+        actChassis = CHASSIS_FREE_UNLIMITED;
+        power_id_bridge.sweep_active = true;
+        power_id_bridge.sweep_start_tick = 10000U;
+        power_id_bridge.pending_abort_reason = 0U;
+        chassis_command_t c = {0};
+        PowerId_ApplyCommand(10700U, &c);
+        assert(power_id_bridge.sweep_active && fabsf(c.stick_wz - 0.35f) < 1e-5f);
+        /* 人工拨杆：立即停扫速且保留人工摇杆输入不覆盖 */
+        c.stick_x = 0.25f;
+        c.stick_wz = 0.0f;
+        PowerId_ApplyCommand(10702U, &c);
+        assert(!power_id_bridge.sweep_active);
+        assert(power_id_bridge.pending_abort_reason == CHASSIS_POWER_ID_AUTO_ABORT_STICK);
+        assert(fabsf(c.stick_x - 0.25f) < 1e-6f);
+        /* 切离 FREE_UNLIMITED -> AUTO_ABORT_MODE */
+        power_id_bridge.sweep_active = true;
+        power_id_bridge.pending_abort_reason = 0U;
+        actChassis = CHASSIS_STOP;
+        c = (chassis_command_t){0};
+        PowerId_ApplyCommand(10704U, &c);
+        assert(!power_id_bridge.sweep_active);
+        assert(power_id_bridge.pending_abort_reason == CHASSIS_POWER_ID_AUTO_ABORT_MODE);
+        /* 硬超时 > 7500 ms -> AUTO_ABORT_TIMEOUT 且归零 */
+        actChassis = CHASSIS_FREE_UNLIMITED;
+        power_id_bridge.sweep_active = true;
+        power_id_bridge.sweep_start_tick = 10000U;
+        power_id_bridge.pending_abort_reason = 0U;
+        c = (chassis_command_t){0};
+        PowerId_ApplyCommand(17600U, &c);
+        assert(!power_id_bridge.sweep_active);
+        assert(power_id_bridge.pending_abort_reason == CHASSIS_POWER_ID_AUTO_ABORT_TIMEOUT);
+        assert(c.stick_wz == 0.0f);
+        assert(kernel_lock_depth == 0);
+    }
+
     /* 验证 CMD_EXIT 触发独立任务退出标志。 */
     chassis_power_id_ctrl.cmd = CHASSIS_POWER_ID_CMD_EXIT;
     chassis_power_id_input_t exit_inp;
@@ -353,7 +509,7 @@ int main(int argc, char **argv)
     assert(chassis_power_id_exit_requested());
 
     assert(critical_depth == 0U);
-    puts("C-500Hz: 状态机/防清空/回绕/4组合成录制/实时预览与免重烧分频切换全部通过");
+    puts("C-500Hz: IDLE开机/运动触发/自动P0/自动空转5重熔断/4组合成录制/实时预览全部通过");
     return 0;
 }
 
@@ -452,6 +608,12 @@ def compile_and_run(tmp: Path, decimation: int, args: list[str]) -> None:
         extract(
             "user/control/chassis/chassis_port.c",
             "void chassis_port_get_snapshot(chassis_port_snapshot_t *out)",
+        ),
+    ).replace(
+        "__POWER_ID_APPLY_COMMAND__",
+        extract(
+            "user/calib/power_id/power_id_task.c",
+            "void PowerId_ApplyCommand(uint32_t tick, chassis_command_t *command)",
         ),
     )
     for hdr in ("cmsis_os2.h", "FreeRTOS.h", "task.h"):
@@ -631,6 +793,37 @@ def main() -> None:
         ctx2.fit({"actor": "UI"})
         saved = ctx2.save_reports_to_workspace()
         assert Path(saved["html"]).exists() and Path(saved["markdown"]).exists()
+
+        # 9) 验证重复 run_id 防呆（拒绝重复拉取已入库的同一份 CCMRAM 缓冲）
+        import time
+        import emberprobe_bridge as ep_tool
+
+        dup_run = pid_tool.load_dump(sess_dir / "air.bin")
+        orig_pull = ep_tool.pull_ccmr_log
+
+        def fake_pull(out_path, progress_cb=None, header_validator=None):
+            if header_validator is not None:
+                header_validator(dup_run.header)
+            shutil.copy2(sess_dir / "air.bin", out_path)
+            return out_path, dup_run
+
+        ep_tool.pull_ccmr_log = fake_pull
+        try:
+            jid_dup = ctx2.start_pull("air", actor="UI", auto_fit=False, force=False)
+            for _ in range(50):
+                if ctx2.jobs[jid_dup]["finished"]:
+                    break
+                time.sleep(0.02)
+            assert ctx2.jobs[jid_dup]["finished"] and ctx2.jobs[jid_dup].get("error_code") == "PWID_DUPLICATE_RUN", ctx2.jobs[jid_dup]
+            # force=True 允许强制拉取
+            jid_force = ctx2.start_pull("air_force", actor="UI", auto_fit=False, force=True)
+            for _ in range(50):
+                if ctx2.jobs[jid_force]["finished"]:
+                    break
+                time.sleep(0.02)
+            assert ctx2.jobs[jid_force]["finished"] and ctx2.jobs[jid_force].get("error") is None, ctx2.jobs[jid_force]
+        finally:
+            ep_tool.pull_ccmr_log = orig_pull
 
         print("PASS: 功率标定前端、一阶滤波延迟联合辨识、可视化工作台与人机双向同步回归全部通过")
 

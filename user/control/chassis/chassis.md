@@ -39,7 +39,7 @@ mode + command + feedback
 | `nav_online` | `bool` | 上位机导航链路在线，超时后由任务清零 |
 | `nav_vx` / `nav_vy` | `m/s` | 上位机平移速度（导航世界系，x 向前、y 向左） |
 | `nav_wz` | `rad/s` | 上位机自转角速度（逆时针为正），`chassis_spin=0` 时采用 |
-| `nav_behavior` | `chassis_behavior_t` | 上位机指定的全自动子行为（`TRANSLATE` 或 `SPIN_FAST`），`nav_online` 为真时生效 |
+| `nav_behavior` | `chassis_behavior_t` | 上位机指定的全自动子行为（`TRANSLATE` 或 `SPIN_VARIABLE`），`nav_online` 为真时生效 |
 
 ### 接口函数
 
@@ -56,7 +56,7 @@ mode + command + feedback
 | 坐标系 | 定义 | 角度来源 | 使用场景 |
 |---|---|---|---|
 | 底盘系 | 固连车体，随底盘实时朝向转动 | 无旋转 | `DIRECT`（遥控自由控制） |
-| 底盘世界系 | 姿态解算启动时刻的车体系（上电 yaw 为 0） | 本地 IMU 实时 yaw `ψ_IB` | 遥控器小陀螺（云台离线回退） |
+| 底盘世界系 | 姿态解算启动时刻的车体系（无云台遥控小陀螺切入瞬间以当时车头朝向锁零） | 本地 IMU 实时 yaw `ψ_IB`（无云台小陀螺取 `ψ_IB - ψ_origin`） | 遥控器小陀螺（云台离线回退） |
 | 导航世界系 | 由雷达观测与云台相对角直接合成的 W 系（不融合底盘 IMU） | `world_heading` 合成航向 `ψ_WB` | `CHASSIS_AUTO`（导航全自动） |
 | 云台系 | x 为云台正前方、y 向左 | 云台相对底盘 yaw 角 `gimbal_yaw_angle`（0～2π） | 遥控器小陀螺（云台在线优先）、`GIMBAL_FOLLOW`（跟随云台） |
 
@@ -84,10 +84,10 @@ mode + command + feedback
 | `CHASSIS_STOP` | `s2=2` | 停机复位 | 提前退出，`reset_control`，四轮零电流指令 | — | — |
 | `CHASSIS_FREE` | `s2=3, s1=1` | 限功率 | `DIRECT` / 自动驻车 `HOLD` | 摇杆 ch3/ch2/ch1 | 底盘系 |
 | `CHASSIS_AUTO` | `s2=3, s1=2` | 限功率 | 在线取 `nav_behavior`，离线 `STOP` | 上位机 `0x1002` | 导航世界系（`ψ_WB`） |
-| `CHASSIS_SPIN` | `s2=3, s1=3` | 限功率 | `SPIN_FAST` | 摇杆 ch3/ch2 | 云台系（在线优先）/ 底盘世界系（`ψ_IB` 回退） |
+| `CHASSIS_SPIN` | `s2=3, s1=3` | 限功率 | `SPIN_VARIABLE` | 摇杆 ch3/ch2 | 云台系（在线优先）/ 底盘世界系（`ψ_IB` 回退） |
 | `CHASSIS_FREE_UNLIMITED` | `s2=1, s1=1` | 不限功率（仅硬件保护） | `DIRECT` / 自动驻车 `HOLD` | 摇杆 ch3/ch2/ch1 | 底盘系 |
 | `CHASSIS_FOLLOW_UNLIMITED` | `s2=1, s1=2` | 不限功率（仅硬件保护） | `SPIN_VARIABLE` | 摇杆 ch3/ch2 | 云台系（在线优先）/ 底盘世界系（`ψ_IB` 回退） |
-| `CHASSIS_SPIN_UNLIMITED` | `s2=1, s1=3` | 不限功率（仅硬件保护） | `SPIN_FAST` | 摇杆 ch3/ch2 | 云台系（在线优先）/ 底盘世界系（`ψ_IB` 回退） |
+| `CHASSIS_SPIN_UNLIMITED` | `s2=1, s1=3` | 不限功率（仅硬件保护） | `SPIN` | 摇杆 ch3/ch2 | 云台系（在线优先）/ 底盘世界系（`ψ_IB` 回退） |
 
 ### 行为表 `chassis_behavior_t`
 
@@ -96,9 +96,8 @@ mode + command + feedback
 | 0 | `STOP` | — | 零目标，清 PID 状态，四轮零电流指令 | — |
 | 1 | `DIRECT` | 底盘系 | `request.wz` 限幅至 `±CHASSIS_MAX_ANGULAR_RAD_S` | `vx, vy, wz` |
 | 2 | `TRANSLATE` | 世界系 | 同 `DIRECT`（全自动 `chassis_spin=0` 使用） | `vx, vy, wz` |
-| 3 | `SPIN_SLOW` | 世界系（AUTO）/ 云台系优先（遥控） | `±0.3 × 上限`（2.4 rad/s），方向取 `spin_forward` | `vx, vy` |
-| 4 | `SPIN_FAST` | 世界系（AUTO）/ 云台系优先（遥控） | `±1.0 × 上限`（12 rad/s），方向取 `spin_forward` | `vx, vy` |
-| 5 | `SPIN_VARIABLE` | 世界系（AUTO）/ 云台系优先（遥控） | `(0.45 + 0.15·sin(φ)) × 上限`（3.6～7.2 rad/s，0.5 Hz），原跟随档使用 | `vx, vy` |
+| 3 | `SPIN` | 世界系（AUTO）/ 云台系优先（遥控） | `±CHASSIS_SPIN_SPEED_RAD_S`（单一配置，默认 7.5 rad/s），方向取 `spin_forward` | `vx, vy` |
+| 5 | `SPIN_VARIABLE` | 世界系（AUTO）/ 云台系优先（遥控） | `±(CHASSIS_SPIN_VARIABLE_CENTER_RAD_S + CHASSIS_SPIN_VARIABLE_AMPLITUDE_RAD_S·sin(φ))`（独立配置，默认 5.25～9.75 rad/s，0.5 Hz），不受普通小陀螺配置影响 | `vx, vy` |
 | 6 | `LAUNCH_RAMP` | 世界系 | `follow_pid` 对齐 `remainderf(target_yaw - chassis_yaw, 2π)` | `vx, vy, target_yaw` |
 | 7 | `GIMBAL_FOLLOW` | 云台系 | `follow_pid` 对齐 `gimbal_yaw_offset + gimbal_yaw_angle`（折算至 `[-π, π]`） | `vx, vy` |
 | 8 | `HOLD` | 四轮位置 | 固定进入时的轮位置，位置比例环 → 轮速 PID | 忽略摇杆与导航速度 |
@@ -122,7 +121,7 @@ mode + command + feedback
 编号 2～6 均依赖航向基准。在 `resolve_target` 中：
 
 - `CHASSIS_AUTO` 仅要求 `feedback->heading_aligned`（不因底盘本地 IMU 异常拉停），始终使用导航世界系 `chassis_yaw`。
-- 遥控小陀螺模式（`CHASSIS_SPIN` / `CHASSIS_SPIN_UNLIMITED` / `CHASSIS_FOLLOW_UNLIMITED`）在 `feedback->gimbal_online` 为真时优先以云台相对角 `feedback->gimbal_yaw_angle` 解算平移（即使本地 IMU 异常也不拉停，但小陀螺防卡死换向仍按 `imu_valid` 门控）；云台离线（`0x320` 超时 20 ms 或角度无效）时回退至本地 `feedback->imu_valid` + `chassis_yaw`（注意：运行中若突然断联回退，参考前方向可能发生一次跳变）；两者皆无效时降级为 `CHASSIS_BEHAVIOR_STOP`。
+- 遥控小陀螺模式（`CHASSIS_SPIN` / `CHASSIS_SPIN_UNLIMITED` / `CHASSIS_FOLLOW_UNLIMITED`）在 `feedback->gimbal_online` 为真时优先以云台相对角 `feedback->gimbal_yaw_angle` 解算平移（即使本地 IMU 异常也不拉停，但小陀螺防卡死换向仍按 `imu_valid` 门控）；云台离线（`0x320` 超时 20 ms 或角度无效）时回退至本地 `feedback->imu_valid` + `chassis_yaw`，并在切入无云台小陀螺瞬间锁定当前 `chassis_yaw` 为 `spin_origin_yaw`（6D/9D 统一以切入瞬间车头朝向为前进方向，普通/变速/不限功率小陀螺间切换不重锁，退出小陀螺、云台恢复在线或 `reset_control` 时清除锁存）；两者皆无效时降级为 `CHASSIS_BEHAVIOR_STOP`。
 - 其余依赖世界系的行为要求 `feedback->imu_valid`；不满足门控时均强制降级为 `CHASSIS_BEHAVIOR_STOP`（零速度目标、清 PID 状态并提交零电流指令），基准恢复后自动继续。
 - `DIRECT`、`GIMBAL_FOLLOW` 和 `HOLD` 不依赖世界航向，不受该门控影响。
 
@@ -130,7 +129,7 @@ mode + command + feedback
 
 在 `resolve_target` 确定行为之后、行为表使用 `spin_forward` 之前每周期执行：
 
-- 仅对 `SPIN_SLOW` / `SPIN_FAST` / `SPIN_VARIABLE` 生效（变速按中心比例 `0.45` 判定）。
+- 仅对 `SPIN` / `SPIN_VARIABLE` 生效（普通小陀螺按 `CHASSIS_SPIN_SPEED_RAD_S`、变速小陀螺按 `CHASSIS_SPIN_VARIABLE_CENTER_RAD_S` 判定）。
 - 当 `feedback->imu_valid` 为真且 `|yaw_rate| < 0.2 × 目标自转角速度` 持续 `0.3 s`（`CHASSIS_SPIN_STUCK_CONFIRM_S`），翻转 `spin_forward` 并进入 `1.0 s` 冷却期（`CHASSIS_SPIN_REVERSE_COOLDOWN_S`）。
 - 冷却期内或 `imu_valid` 为假时不累计计数；非小陀螺行为时清零计数。
 

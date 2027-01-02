@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="218" viewBox="0 0 880 218">
+<rect x="0.5" y="0.5" width="879" height="217" rx="3" fill="#181818" stroke="#303033"/>
+<rect x="1" y="1" width="878" height="27" rx="2" fill="#252526"/>
+<line x1="1" y1="28" x2="879" y2="28" stroke="#303033"/>
+<rect x="11" y="8" width="3.5" height="12" rx="1" fill="#e07a2f"/>
+<text x="20" y="18" fill="#ececec" font-size="11" font-weight="600" font-family="Segoe UI,PingFang SC,sans-serif">时延扫描与 0x052 帧间隔</text>
+<text x="868" y="18" text-anchor="end" fill="#8e8e93" font-size="10" font-family="Consolas,monospace">Δt=+0ms · τ=0.0ms · 降 0.00W</text>
+<rect x="54" y="42" width="378" height="148" fill="#141415" stroke="#262628"/>
+<line x1="54" y1="42.0" x2="432" y2="42.0" stroke="#2d2d30" stroke-width="1"/>
+<text x="48" y="45.5" text-anchor="end" fill="#8e8e93" font-size="10" font-family="Consolas,monospace">6.0W</text>
+<line x1="54" y1="79.0" x2="432" y2="79.0" stroke="#222224" stroke-width="1"/>
+<text x="48" y="82.5" text-anchor="end" fill="#8e8e93" font-size="10" font-family="Consolas,monospace">4.9W</text>
+<line x1="54" y1="116.0" x2="432" y2="116.0" stroke="#222224" stroke-width="1"/>
+<text x="48" y="119.5" text-anchor="end" fill="#8e8e93" font-size="10" font-family="Consolas,monospace">3.7W</text>
+<line x1="54" y1="153.0" x2="432" y2="153.0" stroke="#222224" stroke-width="1"/>
+<text x="48" y="156.5" text-anchor="end" fill="#8e8e93" font-size="10" font-family="Consolas,monospace">2.5W</text>
+<line x1="54" y1="190.0" x2="432" y2="190.0" stroke="#2d2d30" stroke-width="1"/>
+<text x="48" y="193.5" text-anchor="end" fill="#8e8e93" font-size="10" font-family="Consolas,monospace">1.3W</text>
+<line x1="54.0" y1="42" x2="54.0" y2="190" stroke="#2d2d30" stroke-width="1"/>
+<text x="54.0" y="203" text-anchor="middle" fill="#8e8e93" font-size="10" font-family="Consolas,monospace">-40ms</text>
+<line x1="129.6" y1="42" x2="129.6" y2="190" stroke="#222224" stroke-width="1"/>
+<text x="129.6" y="203" text-anchor="middle" fill="#8e8e93" font-size="10" font-family="Consolas,monospace">-24ms</text>
+<line x1="205.2" y1="42" x2="205.2" y2="190" stroke="#222224" stroke-width="1"/>
+<text x="205.2" y="203" text-anchor="middle" fill="#8e8e93" font-size="10" font-family="Consolas,monospace">-8ms</text>
+<line x1="280.8" y1="42" x2="280.8" y2="190" stroke="#222224" stroke-width="1"/>
+<text x="280.8" y="203" text-anchor="middle" fill="#8e8e93" font-size="10" font-family="Consolas,monospace">8ms</text>
+<line x1="356.4" y1="42" x2="356.4" y2="190" stroke="#222224" stroke-width="1"/>
+<text x="356.4" y="203" text-anchor="middle" fill="#8e8e93" font-size="10" font-family="Consolas,monospace">24ms</text>
+<line x1="432.0" y1="42" x2="432.0" y2="190" stroke="#2d2d30" stroke-width="1"/>
+<text x="432.0" y="203" text-anchor="middle" fill="#8e8e93" font-size="10" font-family="Consolas,monospace">40ms</text>
+<polygon fill="rgba(86,156,214,0.10)" points="54.0,151.4 58.7,155.7 63.5,157.4 68.2,157.5 72.9,155.0 77.6,159.3 82.3,161.0 87.1,160.8 91.8,157.8 96.5,161.7 101.2,162.7 106.0,161.9 110.7,158.2 115.4,161.5 120.1,162.0 124.9,160.6 129.6,156.4 134.3,160.4 139.1,161.6 143.8,160.9 148.5,157.4 153.2,161.2 157.9,162.3 162.7,161.9 167.4,158.7 172.1,163.7 176.9,165.8 181.6,165.6 186.3,162.1 191.0,168.2 195.8,171.1 200.5,171.9 205.2,169.2 209.9,176.0 214.7,179.5 219.4,180.2 224.1,176.8 228.8,184.2 233.5,185.4 238.3,184.3 243.0,177.0 247.7,176.4 252.5,170.3 257.2,163.9 261.9,153.7 266.6,153.8 271.4,149.7 276.1,145.4 280.8,137.7 285.5,138.0 290.2,135.0 295.0,131.5 299.7,125.0 304.4,125.1 309.1,122.1 313.9,118.6 318.6,112.5 323.3,112.4 328.1,109.6 332.8,106.6 337.5,101.1 342.2,101.2 346.9,98.8 351.7,96.2 356.4,91.4 361.1,91.4 365.8,89.3 370.6,87.0 375.3,82.5 380.0,82.2 384.8,79.8 389.5,77.1 394.2,72.6 398.9,72.1 403.7,69.9 408.4,67.4 413.1,63.1 417.8,62.7 422.6,60.7 427.3,58.4 432.0,54.4 432.0,190.0 54.0,190.0"/>
+<polyline fill="none" stroke="#569cd6" stroke-width="1.75" points="54.0,151.4 58.7,155.7 63.5,157.4 68.2,157.5 72.9,155.0 77.6,159.3 82.3,161.0 87.1,160.8 91.8,157.8 96.5,161.7 101.2,162.7 106.0,161.9 110.7,158.2 115.4,161.5 120.1,162.0 124.9,160.6 129.6,156.4 134.3,160.4 139.1,161.6 143.8,160.9 148.5,157.4 153.2,161.2 157.9,162.3 162.7,161.9 167.4,158.7 172.1,163.7 176.9,165.8 181.6,165.6 186.3,162.1 191.0,168.2 195.8,171.1 200.5,171.9 205.2,169.2 209.9,176.0 214.7,179.5 219.4,180.2 224.1,176.8 228.8,184.2 233.5,185.4 238.3,184.3 243.0,177.0 247.7,176.4 252.5,170.3 257.2,163.9 261.9,153.7 266.6,153.8 271.4,149.7 276.1,145.4 280.8,137.7 285.5,138.0 290.2,135.0 295.0,131.5 299.7,125.0 304.4,125.1 309.1,122.1 313.9,118.6 318.6,112.5 323.3,112.4 328.1,109.6 332.8,106.6 337.5,101.1 342.2,101.2 346.9,98.8 351.7,96.2 356.4,91.4 361.1,91.4 365.8,89.3 370.6,87.0 375.3,82.5 380.0,82.2 384.8,79.8 389.5,77.1 394.2,72.6 398.9,72.1 403.7,69.9 408.4,67.4 413.1,63.1 417.8,62.7 422.6,60.7 427.3,58.4 432.0,54.4"/>
+<line x1="243.0" y1="42" x2="243.0" y2="190" stroke="#e07a2f" stroke-opacity="0.52" stroke-dasharray="3,3"/>
+<circle cx="243.0" cy="177.0" r="7" fill="rgba(224,122,47,0.24)"/>
+<circle cx="243.0" cy="177.0" r="3.5" fill="#e07a2f"/>
+<rect x="187.0" y="154.0" width="112" height="16" rx="2" fill="#181818" stroke="#e07a2f" stroke-opacity="0.7"/>
+<text x="243.0" y="165.5" text-anchor="middle" fill="#ee883b" font-size="9.6" font-family="Consolas,monospace">Δt=+0ms (1.74W)</text>
+<rect x="486" y="42" width="378" height="148" fill="#141415" stroke="#262628"/>
+<text x="480" y="51" text-anchor="end" fill="#8e8e93" font-size="10" font-family="Consolas,monospace">63</text>
+<text x="480" y="193" text-anchor="end" fill="#8e8e93" font-size="10" font-family="Consolas,monospace">0</text>
+<rect x="659.0" y="60.0" width="32.0" height="130.0" fill="#4ec9b0"/>
+<text x="675.0" y="203" text-anchor="middle" fill="#8e8e93" font-size="9.5" font-family="Consolas,monospace">257.0</text>
+<text x="675.0" y="57.0" text-anchor="middle" fill="#d4d4d4" font-size="9.5" font-family="Consolas,monospace">63</text>
+<text x="858" y="55" text-anchor="end" fill="#4ec9b0" font-size="10" font-family="Consolas,monospace">0x052 主峰 257.0ms (~4Hz)</text>
+</svg>

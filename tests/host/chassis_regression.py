@@ -167,7 +167,7 @@ int main(void)
         assert(fabsf(target.vx - (actChassis == CHASSIS_AUTO ? c.nav_vx : c.stick_x * CHASSIS_MAX_TRANSLATION_MPS)) < 1e-5f);
         assert(chassis_update(&c, 0) && !zero_output());
     }
-    /* 原跟随档只替换自转行为：世界系变速小陀螺按2 s周期在3.6～7.2 rad/s间变化。 */
+    /* 原跟随档只替换自转行为：变速小陀螺按独立物理角速度配置（2 s 周期，5.25～9.75 rad/s）变化。 */
     actChassis = CHASSIS_FOLLOW_UNLIMITED; imu_data.yaw_rate = 10.0f;
     float min_spin = CHASSIS_MAX_ANGULAR_RAD_S, max_spin = 0.0f;
     for (unsigned i = 0; i < 1000; i++)
@@ -178,8 +178,17 @@ int main(void)
         assert(target.vy == 0.0f && target.wz > 0.0f);
         min_spin = fminf(min_spin, target.wz); max_spin = fmaxf(max_spin, target.wz);
     }
-    assert(fabsf(min_spin - (CHASSIS_SPIN_VARIABLE_CENTER_RATIO - CHASSIS_SPIN_VARIABLE_AMPLITUDE_RATIO) * CHASSIS_MAX_ANGULAR_RAD_S) < 0.02f);
-    assert(fabsf(max_spin - (CHASSIS_SPIN_VARIABLE_CENTER_RATIO + CHASSIS_SPIN_VARIABLE_AMPLITUDE_RATIO) * CHASSIS_MAX_ANGULAR_RAD_S) < 0.02f);
+    assert(fabsf(min_spin - (CHASSIS_SPIN_VARIABLE_CENTER_RAD_S - CHASSIS_SPIN_VARIABLE_AMPLITUDE_RAD_S)) < 0.02f);
+    assert(fabsf(max_spin - (CHASSIS_SPIN_VARIABLE_CENTER_RAD_S + CHASSIS_SPIN_VARIABLE_AMPLITUDE_RAD_S)) < 0.02f);
+    /* 限功率小陀螺（CHASSIS_SPIN）改走变速小陀螺；不限功率小陀螺（CHASSIS_SPIN_UNLIMITED）仍走单一配置普通小陀螺。 */
+    actChassis = CHASSIS_SPIN;
+    chassis_port_feedback(0, false, &f);
+    assert(resolve_target(actChassis, &c, &f, &target) == CHASSIS_BEHAVIOR_SPIN_VARIABLE);
+    assert(target.wz >= CHASSIS_SPIN_VARIABLE_CENTER_RAD_S - CHASSIS_SPIN_VARIABLE_AMPLITUDE_RAD_S - 1e-4f
+        && target.wz <= CHASSIS_SPIN_VARIABLE_CENTER_RAD_S + CHASSIS_SPIN_VARIABLE_AMPLITUDE_RAD_S + 1e-4f);
+    actChassis = CHASSIS_SPIN_UNLIMITED;
+    assert(resolve_target(actChassis, &c, &f, &target) == CHASSIS_BEHAVIOR_SPIN);
+    assert(fabsf(target.wz - CHASSIS_SPIN_SPEED_RAD_S) < 1e-5f);
     imu_data.yaw_rate = 0.0f;
     /* 本地 IMU 过期但世界航向仍新鲜：AUTO 照常运行（不因本地 IMU 异常拉停），遥控世界系停止。 */
     clock_tick = 100; world_heading_data.tick = 50;
@@ -234,24 +243,43 @@ int main(void)
     actChassis = CHASSIS_SPIN;
     chassis_port_feedback(205, false, &f);
     assert(f.gimbal_online && !f.imu_valid);
-    assert(resolve_target(actChassis, &c, &f, &target) == CHASSIS_BEHAVIOR_SPIN_FAST);
+    assert(resolve_target(actChassis, &c, &f, &target) == CHASSIS_BEHAVIOR_SPIN_VARIABLE);
     assert(fabsf(target.vx) < 1e-4f && fabsf(target.vy + stick_vx) < 1e-4f && target.wz > 0.0f);
     assert(chassis_update(&c, 205) && !zero_output());
-    /* 云台超时离线（> 20 ms）且 IMU 有效：回退底盘 IMU 世界系（yaw=+pi/2 时推前向右）。 */
+    /* 云台超时离线（> 20 ms）且 IMU 有效：回退底盘 IMU 并在切入瞬间锁定车头朝向（屏蔽 9D ENU 零点偏移），
+     * 首拍推前沿当前车头直走；随后车身逆时针转过 +pi/2 时推前向右；同为小陀螺切档不重锁，退出再进才重锁。 */
     refresh_sources(250);
     imu_data.yaw_rad = half_pi;
     chassis_port_feedback(250, false, &f);
     assert(!f.gimbal_online && f.imu_valid);
-    assert(resolve_target(actChassis, &c, &f, &target) == CHASSIS_BEHAVIOR_SPIN_FAST);
+    assert(resolve_target(actChassis, &c, &f, &target) == CHASSIS_BEHAVIOR_SPIN_VARIABLE);
+    assert(fabsf(target.vx - stick_vx) < 1e-4f && fabsf(target.vy) < 1e-4f && target.wz > 0.0f);
+    imu_data.yaw_rad = half_pi + half_pi;
+    chassis_port_feedback(250, false, &f);
+    assert(resolve_target(actChassis, &c, &f, &target) == CHASSIS_BEHAVIOR_SPIN_VARIABLE);
     assert(fabsf(target.vx) < 1e-4f && fabsf(target.vy + stick_vx) < 1e-4f && target.wz > 0.0f);
-    /* CHASSIS_AUTO 下即便云台在线且为 SPIN_FAST，仍严格按导航世界航向解算。 */
+    /* 小陀螺档位间切换（变速 ↔ 普通）保持同一锁定前向，不因切档随机重锁。 */
+    actChassis = CHASSIS_SPIN_UNLIMITED;
+    assert(resolve_target(actChassis, &c, &f, &target) == CHASSIS_BEHAVIOR_SPIN);
+    assert(fabsf(target.vx) < 1e-4f && fabsf(target.vy + stick_vx) < 1e-4f && target.wz > 0.0f);
+    /* 退出小陀螺到 FREE 再重新进入：以重新进入瞬间的车头朝向为新前向。 */
+    actChassis = CHASSIS_FREE;
+    assert(resolve_target(actChassis, &c, &f, &target) == CHASSIS_BEHAVIOR_DIRECT);
+    actChassis = CHASSIS_SPIN;
+    assert(resolve_target(actChassis, &c, &f, &target) == CHASSIS_BEHAVIOR_SPIN_VARIABLE);
+    assert(fabsf(target.vx - stick_vx) < 1e-4f && fabsf(target.vy) < 1e-4f && target.wz > 0.0f);
+    /* CHASSIS_AUTO 下即便云台在线或离线且为 SPIN_VARIABLE，仍严格按导航世界航向解算（不减 spin_origin_yaw）。 */
     gimbal_data.tick = 250; gimbal_data.yaw_angle_rad = half_pi;
-    world_heading_data.world_yaw_rad = 0.0f;
-    c.nav_behavior = CHASSIS_BEHAVIOR_SPIN_FAST;
+    world_heading_data.world_yaw_rad = half_pi;
+    c.nav_behavior = CHASSIS_BEHAVIOR_SPIN_VARIABLE;
     actChassis = CHASSIS_AUTO;
     chassis_port_feedback(250, true, &f);
     assert(f.gimbal_online && f.heading_aligned);
-    assert(resolve_target(actChassis, &c, &f, &target) == CHASSIS_BEHAVIOR_SPIN_FAST);
+    assert(resolve_target(actChassis, &c, &f, &target) == CHASSIS_BEHAVIOR_SPIN_VARIABLE);
+    assert(fabsf(target.vx) < 1e-4f && fabsf(target.vy + c.nav_vx) < 1e-4f);
+    world_heading_data.world_yaw_rad = 0.0f;
+    chassis_port_feedback(250, true, &f);
+    assert(resolve_target(actChassis, &c, &f, &target) == CHASSIS_BEHAVIOR_SPIN_VARIABLE);
     assert(fabsf(target.vx - c.nav_vx) < 1e-4f && fabsf(target.vy) < 1e-4f);
     /* 还原后续测试状态。 */
     c.nav_behavior = CHASSIS_BEHAVIOR_TRANSLATE;
@@ -283,10 +311,11 @@ if __name__ == '__main__':
         (directory / 'cmsis_os2.h').write_text('/* 主机 RTOS 桩由测试源提供。 */\n')
         source.write_text(support + controller + functions + tests)
         binary = directory / 'chassis'
-        includes = ['user/control/chassis', 'user/control/heading', 'user/control/watchdog',
+        includes = ['user/calib', 'user/control/chassis', 'user/control/heading', 'user/control/watchdog',
                     'user/algorithm/pid', 'user/algorithm/qcp']
         subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror',
                         '-fsanitize=address,undefined', '-fno-pie', '-no-pie',
+                        '-DCHASSIS_POWER_ID_ENABLE=0U',
                         '-I' + str(directory), *['-I' + str(ROOT / path) for path in includes], str(source),
                         str(ROOT / 'user/algorithm/pid/pid.c'),
                         str(ROOT / 'user/algorithm/qcp/qcp_solver.c'), '-lm', '-o', str(binary)], check=True)

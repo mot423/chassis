@@ -2,7 +2,8 @@
  * 硬件同步：由 BMI088 INT3 (PC5 / EXTI9_5, 1 kHz) 与 INT1 (PC4 / EXTI4, 400 Hz) 驱动采样，
  * SPI1 为 16 分频（5.25 MHz）整帧阻塞突发读；等待超时 5 ms 兜底，不喂 WATCH_IMU 以触发 100 ms 过期保护。
  * 磁力计与 9D 融合：默认 INS_VQF_USE_9D == 0U 时走纯 6D 链路且不访问 I2C3/IST8310；
- * 置 INS_VQF_USE_9D == 1U 时启用 IST8310 (I2C3 400 kHz, PG3 / EXTI3, 200 Hz) 与 VQF 9D（异常自动降级 6D）。
+ * 置 INS_VQF_USE_9D == 1U 时启用 IST8310 (I2C3 400 kHz 非阻塞中断读, PG3 / EXTI3, 200 Hz) 与 VQF 9D（异常自动降级 6D），
+ * CubeMX 中需启用 I2C3_EV_IRQn 与 I2C3_ER_IRQn，抢占优先级 5。
  * CAL_ON_STARTUP 非零时，由 Calib_TaskStart 动态创建一次性校准线程，本任务等待交接后再绑定 DRDY 中断。
  */
 //
@@ -39,14 +40,18 @@
 /* 硬件 GYRO DRDY 等待超时（毫秒）：有限等待确保 INT3 异常时温控不挂死且停止喂狗。 */
 #define INS_DRDY_TIMEOUT_MS   5U
 /* DWT 实测陀螺积分步长合法窗口（微秒）：超出范围回退名义周期 VQF_GYR_DT，防止首拍或断点造成过大积分。 */
-#define INS_DT_MIN_US         200U
-#define INS_DT_MAX_US         20000U
+#define INS_DT_MIN_US            200U
+#define INS_DT_MAX_US            20000U
 #if INS_MAG_ENABLE != 0U
-/* IST8310 启动最大重试次数、运行期连续总线错脱机门限及最小有效磁场模长（uT）。 */
-#define INS_MAG_INIT_RETRIES  2U
-#define INS_MAG_ERR_LIMIT     10U
-#define INS_MAG_MIN_NORM_UT   1e-3f
+/* IST8310 启动最大重试次数、运行期异步读超时（ms）、连续错脱机门限及最小有效磁场模长（uT）。 */
+#define INS_MAG_INIT_RETRIES     2U
+#define INS_MAG_ASYNC_TIMEOUT_MS 3U
+#define INS_MAG_ERR_LIMIT        10U
+#define INS_MAG_MIN_NORM_UT      1e-3f
 #endif
+
+_Static_assert(VQF_GYR_DT > 0.0f && VQF_ACC_DT > 0.0f && VQF_MAG_DT > 0.0f,
+               "VQF 采样周期须为正（检查 bias_config.h 是否误填零偏）");
 
 static float attitude_quaternion[4];
 static vqf_real_t gyro_bias[CAL_AXES];
@@ -190,68 +195,68 @@ void INS_Task(void *argument)
         }
 
 #if INS_MAG_ENABLE != 0U
-        /* 磁力计 200 Hz 采样：优先消费 PG3 EXTI3 标志；仅首拍或陀螺超时兜底时经 I2C3 查 STAT1。
-         * 连续总线错超限时主动脱机，避免 I2C3 故障拖慢 1 kHz 陀螺主环。 */
+        /* 磁力计 200 Hz 非阻塞中断采样：先消费上一拍已完成的 I2C3 中断读取（超时自动非阻塞中止复位），
+         * 再在总线空闲且收到 PG3 EXTI3（或首拍/陀螺超时兜底）时发起下一次 6 字节异步突发读，零阻塞 1 kHz 陀螺主环。 */
         if (mag_online)
         {
-            bool mag_ready = ins_drdy_take_mag();
-            if (!mag_ready && poll_fallback)
+            ist8310_sample_t mag_sample;
+            const ist8310_async_status_t mag_status = ist8310_poll_mag(&mag_sample, now_tick, INS_MAG_ASYNC_TIMEOUT_MS);
+            if (mag_status == IST8310_ASYNC_DONE)
             {
-                if (ist8310_drdy(&mag_ready) != IST8310_OK)
+                float mag_cal[3];
+                mag_err_streak = 0U;
+                mag_apply_calibration(mag_sample.data, mag_cal);
+
+                const float mag_norm_sq = mag_cal[0] * mag_cal[0]
+                                        + mag_cal[1] * mag_cal[1]
+                                        + mag_cal[2] * mag_cal[2];
+                const bool mag_valid = !mag_sample.saturated
+                                    && isfinite(mag_cal[0])
+                                    && isfinite(mag_cal[1])
+                                    && isfinite(mag_cal[2])
+                                    && (mag_norm_sq >= (INS_MAG_MIN_NORM_UT * INS_MAG_MIN_NORM_UT));
+
+                const int32_t lock = osKernelLock();
+                if (lock >= 0)
                 {
-                    mag_ready = false;
+                    ins_raw_snapshot.mag[0] = mag_cal[0];
+                    ins_raw_snapshot.mag[1] = mag_cal[1];
+                    ins_raw_snapshot.mag[2] = mag_cal[2];
+                    ins_raw_snapshot.mag_tick = now_tick;
+                    ins_raw_snapshot.mag_saturated = mag_sample.saturated;
+                    ins_raw_snapshot.mag_valid = mag_valid;
+                    ins_raw_snapshot.mag_seq++;
+                }
+                if (lock == 0)
+                {
+                    (void)osKernelRestoreLock(lock);
+                }
+
+#if INS_VQF_USE_9D != 0U
+                if (mag_valid)
+                {
+                    updateMag(mag_cal);
+                    vqf_mag_dist_detected = getMagDistDetected();
+                }
+#endif
+            }
+            else if (mag_status == IST8310_ASYNC_ERROR || mag_status == IST8310_ASYNC_TIMEOUT)
+            {
+                if (++mag_err_streak >= INS_MAG_ERR_LIMIT)
+                {
+                    mag_online = false;
+                }
+            }
+
+            if (mag_online && !ist8310_is_busy())
+            {
+                const bool mag_ready = ins_drdy_take_mag() || poll_fallback;
+                if (mag_ready && ist8310_start_read_mag(now_tick) != IST8310_OK)
+                {
                     if (++mag_err_streak >= INS_MAG_ERR_LIMIT)
                     {
                         mag_online = false;
                     }
-                }
-            }
-
-            if (mag_ready)
-            {
-                ist8310_sample_t mag_sample;
-                if (ist8310_read_mag(&mag_sample) == IST8310_OK)
-                {
-                    float mag_cal[3];
-                    mag_err_streak = 0U;
-                    mag_apply_calibration(mag_sample.data, mag_cal);
-
-                    const float mag_norm_sq = mag_cal[0] * mag_cal[0]
-                                            + mag_cal[1] * mag_cal[1]
-                                            + mag_cal[2] * mag_cal[2];
-                    const bool mag_valid = !mag_sample.saturated
-                                        && isfinite(mag_cal[0])
-                                        && isfinite(mag_cal[1])
-                                        && isfinite(mag_cal[2])
-                                        && (mag_norm_sq >= (INS_MAG_MIN_NORM_UT * INS_MAG_MIN_NORM_UT));
-
-                    const int32_t lock = osKernelLock();
-                    if (lock >= 0)
-                    {
-                        ins_raw_snapshot.mag[0] = mag_cal[0];
-                        ins_raw_snapshot.mag[1] = mag_cal[1];
-                        ins_raw_snapshot.mag[2] = mag_cal[2];
-                        ins_raw_snapshot.mag_tick = now_tick;
-                        ins_raw_snapshot.mag_saturated = mag_sample.saturated;
-                        ins_raw_snapshot.mag_valid = mag_valid;
-                        ins_raw_snapshot.mag_seq++;
-                    }
-                    if (lock == 0)
-                    {
-                        (void)osKernelRestoreLock(lock);
-                    }
-
-#if INS_VQF_USE_9D != 0U
-                    if (mag_valid)
-                    {
-                        updateMag(mag_cal);
-                        vqf_mag_dist_detected = getMagDistDetected();
-                    }
-#endif
-                }
-                else if (++mag_err_streak >= INS_MAG_ERR_LIMIT)
-                {
-                    mag_online = false;
                 }
             }
         }

@@ -61,7 +61,7 @@ void Chassis_Task(void *argument)
             command.nav_vx = host_command.vx;
             command.nav_vy = host_command.vy;
             command.nav_wz = host_command.wz;
-            command.nav_behavior = host_command.chassis_spin ? CHASSIS_BEHAVIOR_SPIN_FAST : CHASSIS_BEHAVIOR_TRANSLATE;
+            command.nav_behavior = host_command.chassis_spin ? CHASSIS_BEHAVIOR_SPIN_VARIABLE : CHASSIS_BEHAVIOR_TRANSLATE;
             command.nav_online = true;
             watchdog_control_feed(WATCH_NAV);
         }
@@ -95,6 +95,10 @@ void Chassis_Task(void *argument)
         command.stick_x = (float)stick_x * CHASSIS_STICK_X_DIRECTION / CHASSIS_STICK_FULL_SCALE;
         command.stick_y = (float)stick_y * CHASSIS_STICK_Y_DIRECTION / CHASSIS_STICK_FULL_SCALE;
         command.stick_wz = (float)stick_wz / CHASSIS_STICK_FULL_SCALE;
+
+#if CHASSIS_POWER_ID_ENABLE != 0U
+        PowerId_ApplyCommand(tick, &command);
+#endif
 
         chassis_ready = chassis_update(&command, tick);
 

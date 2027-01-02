@@ -10,6 +10,9 @@
 typedef struct
 {
     bool live;
+    bool async_active;
+    uint32_t async_start_tick;
+    uint8_t async_payload[6];
     uint8_t last_verify_reg;
     uint8_t last_verify_wrote;
     uint8_t last_verify_read;
@@ -32,6 +35,23 @@ static const ist8310_reg_cfg_t cfg_table[] = {
     {IST8310_REG_PDCNTL,  IST8310_PDCNTL_NORMAL,     IST8310_PDCNTL_MASK},
     {IST8310_REG_CNTL1,   IST8310_CNTL1_CONT_200HZ,  IST8310_CNTL1_MODE_MASK},
 };
+
+static void decode_mag_payload(const uint8_t payload[6], ist8310_sample_t *out)
+{
+    bool sat = false;
+
+    for (uint32_t i = 0U; i < 3U; ++i)
+    {
+        const uint16_t u = (uint16_t)payload[2U * i] | ((uint16_t)payload[2U * i + 1U] << 8U);
+        const int16_t raw = (int16_t)u;
+        if (raw == INT16_MIN || raw == INT16_MAX)
+        {
+            sat = true;
+        }
+        out->data[i] = (float)raw * IST8310_MAG_SEN_UT_PER_LSB;
+    }
+    out->saturated = sat;
+}
 
 static ist8310_err_t write_and_verify(const ist8310_reg_cfg_t *cfg)
 {
@@ -65,6 +85,10 @@ ist8310_err_t ist8310_init(void)
 {
     uint8_t chip_id = 0U;
 
+    if (drv.async_active)
+    {
+        ist8310_bus_abort_it();
+    }
     memset(&drv, 0, sizeof(drv));
 
     /* 硬件复位保证冷/热启动寄存器幂等。 */
@@ -131,7 +155,6 @@ ist8310_err_t ist8310_drdy(bool *ready)
 ist8310_err_t ist8310_read_mag(ist8310_sample_t *out)
 {
     uint8_t payload[6];
-    bool sat = false;
 
     if (out == NULL)
     {
@@ -146,16 +169,62 @@ ist8310_err_t ist8310_read_mag(ist8310_sample_t *out)
         return IST8310_ERR_BUS;
     }
 
-    for (uint32_t i = 0U; i < 3U; ++i)
-    {
-        const uint16_t u = (uint16_t)payload[2U * i] | ((uint16_t)payload[2U * i + 1U] << 8U);
-        const int16_t raw = (int16_t)u;
-        if (raw == INT16_MIN || raw == INT16_MAX)
-        {
-            sat = true;
-        }
-        out->data[i] = (float)raw * IST8310_MAG_SEN_UT_PER_LSB;
-    }
-    out->saturated = sat;
+    decode_mag_payload(payload, out);
     return IST8310_OK;
+}
+
+bool ist8310_is_busy(void)
+{
+    return drv.async_active;
+}
+
+ist8310_err_t ist8310_start_read_mag(uint32_t now_tick)
+{
+    if (!drv.live)
+    {
+        return IST8310_ERR_NOT_READY;
+    }
+    if (drv.async_active)
+    {
+        return IST8310_ERR_BUSY;
+    }
+    if (!ist8310_bus_read_regs_it(IST8310_REG_DATAXL, drv.async_payload, 6U))
+    {
+        return IST8310_ERR_BUS;
+    }
+    drv.async_start_tick = now_tick;
+    drv.async_active = true;
+    return IST8310_OK;
+}
+
+ist8310_async_status_t ist8310_poll_mag(ist8310_sample_t *out, uint32_t now_tick, uint32_t timeout_ms)
+{
+    if (!drv.async_active)
+    {
+        return IST8310_ASYNC_IDLE;
+    }
+
+    const ist8310_bus_state_t bus_state = ist8310_bus_take_it_state();
+    if (bus_state == IST8310_BUS_DONE)
+    {
+        drv.async_active = false;
+        if (out != NULL)
+        {
+            decode_mag_payload(drv.async_payload, out);
+        }
+        return IST8310_ASYNC_DONE;
+    }
+    if (bus_state == IST8310_BUS_ERROR || bus_state == IST8310_BUS_IDLE)
+    {
+        drv.async_active = false;
+        return IST8310_ASYNC_ERROR;
+    }
+
+    if (timeout_ms > 0U && (now_tick - drv.async_start_tick) >= timeout_ms)
+    {
+        ist8310_bus_abort_it();
+        drv.async_active = false;
+        return IST8310_ASYNC_TIMEOUT;
+    }
+    return IST8310_ASYNC_BUSY;
 }

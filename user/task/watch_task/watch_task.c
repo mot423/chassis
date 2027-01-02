@@ -6,6 +6,7 @@
 
 #include "board_led.h"
 #include "cmsis_os2.h"
+#include "super_capacitor.h"
 #include "watchdog.h"
 #include "watchdog_control.h"
 
@@ -23,15 +24,16 @@ void Watchdog_Task(void *argument)
 
     for (;;)
     {
+        supercap_data_t supercap;
         const bool remote_expired = watchdog_is_expired(WATCH_REMOTE);
         const bool imu_expired = watchdog_is_expired(WATCH_IMU);
-        const bool host_expired = watchdog_is_expired(WATCH_HOST);
+        supercap_get_data(&supercap);
 
         /* 遥控链路超时的清零与安全行为由 remote_task 处理，此处只驱动指示灯 */
         board_led_set(BOARD_LED_BLUE, !remote_expired);
-        /* 上位机链路仅指示：收到有效上位机帧时绿灯亮；导航和云台指令的失效保护在各自所有者处。 */
-        board_led_set(BOARD_LED_GREEN, !host_expired);
-        /* 姿态任务活动指示让出绿灯，改用红灯：亮表示 INS_Task 在按周期采样。 */
+        /* 超级电容在线指示（0x052 反馈未超时）：在线亮绿灯；功率降级与离线保护仍在底盘控制层。 */
+        board_led_set(BOARD_LED_GREEN, supercap.online);
+        /* 姿态任务活动指示使用红灯：亮表示 INS_Task 在按周期采样。 */
         board_led_set(BOARD_LED_RED, !imu_expired);
 
 #if defined(HAL_IWDG_MODULE_ENABLED)

@@ -35,19 +35,37 @@ typedef enum
 
 typedef enum
 {
-    CHASSIS_POWER_ID_TRIG_AUTO_ACTIVE = 0U, /* 默认：离开 CHASSIS_STOP（拨杆解锁）即自动开始录满冻结 */
+    CHASSIS_POWER_ID_TRIG_AUTO_MOTION = 0U, /* 默认：ARMED 后等待真实起速/出力（推摇杆）瞬间再开录，无需切急停 */
     CHASSIS_POWER_ID_TRIG_IMMEDIATE   = 1U, /* 立即开始录制（含 STOP 静止空载工况） */
     CHASSIS_POWER_ID_TRIG_MANUAL      = 2U  /* 仅当 SWD/EmberProbe 写入 CMD_START 时开始 */
 } chassis_power_id_trigger_t;
 
+/* 兼容旧名：默认触发已由“离开 STOP”升级为“检测到真实运动/力矩”。 */
+#define CHASSIS_POWER_ID_TRIG_AUTO_ACTIVE CHASSIS_POWER_ID_TRIG_AUTO_MOTION
+
 typedef enum
 {
-    CHASSIS_POWER_ID_CMD_NONE  = 0U,
-    CHASSIS_POWER_ID_CMD_START = 1U, /* 清空旧缓冲并立即开始录制（包含 STOP 静止测 P0） */
-    CHASSIS_POWER_ID_CMD_ARM   = 2U, /* 清空旧缓冲并进入 ARMED（等待离开 STOP 自动触发） */
-    CHASSIS_POWER_ID_CMD_STOP  = 3U, /* 提前冻结当前录制转 DONE，便于立即导出 */
-    CHASSIS_POWER_ID_CMD_EXIT  = 4U  /* 冻结后请求独立录制任务自删退出（osThreadExit） */
+    CHASSIS_POWER_ID_CMD_NONE      = 0U,
+    CHASSIS_POWER_ID_CMD_START     = 1U, /* 清空旧缓冲并立即开始录满（包含 STOP 静止测 P0） */
+    CHASSIS_POWER_ID_CMD_ARM       = 2U, /* 清空旧缓冲并进入 ARMED（等待真实起速/推杆自动触发） */
+    CHASSIS_POWER_ID_CMD_STOP      = 3U, /* 提前冻结当前录制转 DONE，并中止任何自动激励 */
+    CHASSIS_POWER_ID_CMD_EXIT      = 4U, /* 冻结后请求独立录制任务自删退出（osThreadExit） */
+    CHASSIS_POWER_ID_CMD_AUTO_IDLE = 5U, /* 自动录静止空载 P0（500 Hz × 750 帧 ≈ 1.5 s 自动冻结） */
+    CHASSIS_POWER_ID_CMD_AUTO_AIR  = 6U  /* 架空自动空转扫速 K2（250 Hz × 6.4 s，五重安全熔断） */
 } chassis_power_id_cmd_t;
+
+typedef enum
+{
+    CHASSIS_POWER_ID_AUTO_IDLE_STATE    = 0U, /* 无自动激励 */
+    CHASSIS_POWER_ID_AUTO_RUNNING_P0    = 1U, /* 正在自动录静止 P0 */
+    CHASSIS_POWER_ID_AUTO_RUNNING_AIR   = 2U, /* 正在自动空转扫速 K2 */
+    CHASSIS_POWER_ID_AUTO_DONE_OK       = 3U, /* 自动标定正常完成 */
+    CHASSIS_POWER_ID_AUTO_ABORT_MODE    = 4U, /* 熔断：未处于不限功率直控（s2=1,s1=1）或切离 */
+    CHASSIS_POWER_ID_AUTO_ABORT_STICK   = 5U, /* 熔断：遥控失联或人工拨动摇杆接管 */
+    CHASSIS_POWER_ID_AUTO_ABORT_LINK    = 6U, /* 熔断：电机/超电离线、报错或超温 */
+    CHASSIS_POWER_ID_AUTO_ABORT_TORQUE  = 7U, /* 熔断：检测到高力矩堵转（疑似未架空落地） */
+    CHASSIS_POWER_ID_AUTO_ABORT_TIMEOUT = 8U  /* 熔断：自动激励总时长超时 */
+} chassis_power_id_auto_status_t;
 
 /* 标定录制输入快照：由 PowerId_Task 从正式只读快照组装，避免正式头文件携带标定字段。 */
 typedef struct
@@ -123,6 +141,7 @@ typedef struct
     uint32_t state;                 /* 当前录制状态镜像 */
     uint32_t count;                 /* 已写入样本数镜像 */
     uint32_t run_id;                /* 当前批次号镜像 */
+    uint32_t auto_status;           /* chassis_power_id_auto_status_t，自动空载/熔断状态 */
     uintptr_t log_addr;             /* chassis_power_id_log 起始地址（STM32F407 CCMRAM 为 0x10000000） */
     uint32_t log_size_bytes;        /* sizeof(chassis_power_id_log_t)，可直接作为 dump 长度 */
 } chassis_power_id_ctrl_t;
@@ -163,6 +182,10 @@ void chassis_power_id_record(uint32_t tick, chassis_mode_t mode, chassis_behavio
                              const float wheel_output[CHASSIS_MOTOR_COUNT]);
 void chassis_power_id_note_missed(uint32_t missed_cycles);
 bool chassis_power_id_exit_requested(void);
+void chassis_power_id_abort_auto(uint32_t tick, chassis_power_id_auto_status_t reason);
+bool chassis_power_id_air_sweep_active(void);
+uint32_t chassis_power_id_air_sweep_start_tick(void);
+float chassis_power_id_air_sweep_stick_wz(uint32_t elapsed_ms);
 
 #endif
 

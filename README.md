@@ -11,7 +11,7 @@
 ### 1. 统一 SI 物理量纲与显式时间语义
 - `Chassis_Task` 固定 `2 ms (500 Hz)` 周期运行（`osDelayUntil`），速度环、跟随角环、驻车位置环均采用 **SI 物理单位**（`m/s`、`rad/s`、`N·m`）与显式步长 `dt_s`（底盘固定周期注入 `period_s = 0.002 s`，IMU 陀螺积分采用 DWT 实测步长）。
 - **工程价值**：$K_p / K_i / K_d$ 具备明确的物理刚度与阻尼含义，可直接与四轮动力学逆解、功率模型和前馈项在同一量纲下联立；当控制频率、减速比、轮径变化或跨车移植时，无需围绕原始编码器/电流刻度重新推算经验比例，兼顾复用性与调参效率。
-- 运动控制覆盖自由直控、云台跟随、快/慢/正弦变速小陀螺、自动导航，以及小陀螺堵转自动换向和自由不限功率模式下的低速驻车保持（HOLD 位置环 + 速度阻尼）。
+- 运动控制覆盖自由直控、云台跟随、普通小陀螺与独立正弦变速小陀螺、自动导航，以及小陀螺堵转自动换向、无云台切入小陀螺航向锁定和自由不限功率模式下的低速驻车保持（HOLD 位置环 + 速度阻尼）。
 
 ### 2. 模型化功率分配与多重执行器保护
 - 基于电机功率模型 $P = k_1\sum\tau^2 + \sum(\tau\omega) + k_2\sum\omega^2 + P_0$，结合 **QCP 二次约束求解** 与 **RLS 参数跟踪**，协同裁判功率上限、虚拟缓冲能量环与超级电容电量完成四轮力矩分配。
@@ -19,7 +19,7 @@
 - 异常与安全兜底：超级电容离线自动切换为电机反馈保守估算；不限功率模式仍保留总供电上限（`480 W`）与电机反馈温度线性降额/截断保护（`80~100 °C`）。
 
 ### 3. 硬件 DRDY 1 kHz 姿态融合、恒温容错与双航向解耦
-- **硬件触发与混合精度融合**：BMI088 由 `PC5 (INT3, 1 kHz)` / `PC4 (INT1, 400 Hz)` EXTI 唤醒 `ins_task`（`osPriorityHigh`），以 DWT 实测步长驱动混合精度 **VQF**（姿态 `float` + 二阶滤波 `double`），`5 ms` 超时兜底并停喂 `WATCH_IMU`。支持通过 `INS_VQF_USE_9D` 切换 6D 或融合 IST8310（`I2C3 400 kHz` + `PG3 EXTI3 200 Hz`）的 9D 模式，磁力计初始化失败或连续总线异常时自动冻结 `delta` 退回 6D，不影响陀螺主环。
+- **硬件触发与混合精度融合**：BMI088 由 `PC5 (INT3, 1 kHz)` / `PC4 (INT1, 400 Hz)` EXTI 唤醒 `ins_task`（`osPriorityHigh`），以 DWT 实测步长驱动混合精度 **VQF**（姿态 `float` + 二阶滤波 `double`），`5 ms` 超时兜底并停喂 `WATCH_IMU`。支持通过 `INS_VQF_USE_9D` 切换 6D 或融合 IST8310（`I2C3 400 kHz` 非阻塞 `HAL_I2C_Mem_Read_IT` + `PG3 EXTI3 200 Hz`）的 9D 模式，磁力计初始化失败或连续总线异常时自动冻结 `delta` 退回 6D，零阻塞陀螺主环。
 - **恒温分级容错**：`TIM10` 40 °C 恒温闭环将“瞬态读温异常”（当拍关断 PWM、保留积分）与“持续异常约 `3 s` / 超温 `≥ 60 °C`”（粘滞锁存关断）分开处理，兼顾抗瞬态干扰与热安全。
 - **本地 IMU 与自动导航航向解耦**：底盘本地姿态（遥控世界系、前馈、防卡死）与自动导航世界航向（`0x1004` 雷达航向 + `0x320` 云台相对角 `0~4 ms` 有界外推）独立发布，统一按 `100 ms` 判过期并抑制依赖姿态的控制和通信帧，防止单路失效污染全局状态。
 
@@ -29,10 +29,10 @@
 
 | 标定项 | 板端任务 | 主机工具 | 关注点 |
 |---|---|---|---|
-| **底盘功率模型辨识** | `PowerId_Task`（`500 Hz` / 64 KiB CCMRAM，1600 帧） | [chassis_power_id_studio.py](tools/chassis_power_id_studio.py) | SWD/EmberProbe 导出、延迟扫描、四象限激励检查、留出集验证与 C 宏导出 |
+| **底盘功率模型辨识** | `PowerId_Task`（`500 Hz` / 64 KiB CCMRAM，1600 帧） | [chassis_power_id_studio.py](tools/chassis_power_id_studio.py) | 一键自动静止 P0 + 架空自动空转 K2（五重安全熔断）、运动触发 ARM、自动拉包防重、延迟扫描与留出集验证 |
 | **IMU 温漂辨识** | `ThermalId_Task`（`200 Hz` / 64 KiB CCMRAM，1400 窗） | [imu_thermal_id_studio.py](tools/imu_thermal_id_studio.py) | 冷机基线→升温→保温→降温分段采集，低温工作区/全温区对照拟合与回滞检验 |
 | **上电静止零偏校准** | `Calib_Task`（一次性动态任务，完成后退出） | 集成于 [imu_thermal_id_studio.py](tools/imu_thermal_id_studio.py) | 可选加速度计机械自检，恒温稳态确认后静态采集 10 s 零偏并交接结果 |
-| **蜂鸣器状态提示** | `user/module/buzzer/`（`TIM4_CH3` PWM） | — | 用不同提示音区分标定启动、达温、降温、完成与异常，便于脱离屏幕操作 |
+| **蜂鸣器状态提示** | `user/module/buzzer/`（`TIM4_CH3` PWM，主响度对齐 `4000 Hz` 谐振峰） | — | 用不同提示音区分标定启动、达温、降温、完成与安全熔断，便于脱离屏幕操作 |
 
 > 完整操作流程见 [docs/offline_calib_manual.md](docs/offline_calib_manual.md)。
 
@@ -113,7 +113,7 @@ flowchart LR
 | 外设 | 用途 | 参数 / 模式 |
 |---|---|---|
 | `SPI1` | BMI088 陀螺仪 + 加速度计 | `5.25 MHz` 阻塞读，`PC5 (INT3)` 1 kHz / `PC4 (INT1)` 400 Hz EXTI |
-| `I2C3` | IST8310 三轴磁力计 | `400 kHz` Fast Mode，`PG3 (EXTI3)` 200 Hz（由 `INS_MAG_ENABLE` 控制） |
+| `I2C3` | 板载 IST8310 三轴磁力计 | `400 kHz` Fast Mode，非阻塞 `HAL_I2C_Mem_Read_IT` + `PG3 (EXTI3)` 200 Hz（由 `INS_MAG_ENABLE` 控制） |
 | `USART1` | 导航上位机通信 | `460800 bps`，RX Circular DMA + IDLE / TX Normal DMA |
 | `USART3` | 遥控器 DBUS 接收 | `100000 bps`，RX Circular DMA + IDLE |
 | `USART6` | 裁判系统收发 | `115200 bps`，RX Circular DMA + IDLE / TX Normal DMA |
@@ -131,7 +131,7 @@ flowchart LR
 | `cancom_task` | `osPriorityNormal` | `1024 B` | `4 ms` 周期 | 云台/超电 CAN1 通信与总线恢复 |
 | `remote_task` | `osPriorityLow` | `512 B` | 信号量阻塞 + 超时 | DBUS 解码、模式切换、急停与超时保护 |
 | `uartcom_task` | `osPriorityLow` | `1024 B` | `2 ms` + 信号量 | 导航上位机协议帧收发 |
-| `watchdog_task` | `osPriorityLow` | `512 B` | `2 ms` 周期 | `WATCH_REMOTE` / `WATCH_IMU` / `WATCH_HOST` 状态监视 |
+| `watchdog_task` | `osPriorityLow` | `512 B` | `2 ms` 周期 | `WATCH_REMOTE`（蓝灯）/ `WATCH_IMU`（红灯）/ `supercap.online`（绿灯）状态监视 |
 | `calib / power_id / thermal_id` | 动态按需创建 | `1536~2048 B` | 对应标定宏非零时创建 | 离线标定用，正式比赛不创建 |
 
 ---
