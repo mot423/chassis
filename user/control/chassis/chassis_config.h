@@ -10,7 +10,7 @@
 #define CHASSIS_RADIUS_Y_M              0.2138f  /* 轮接地点到车体中心的左右向距离，单位 m */
 #define CHASSIS_MASS_KG                 7.4f   /* 整车质量，单位 kg，须实车称量 */
 #define CHASSIS_INERTIA_KGM2            0.4754f   /* 竖直轴转动惯量，单位 kg·m²，已标定 */
-#define CHASSIS_FRICTION_COEFFICIENT    0.320f    /* 轮地摩擦系数，决定防滑力矩上限，待实测 */
+#define CHASSIS_FRICTION_COEFFICIENT    0.420f    /* 轮地摩擦系数，决定防滑力矩上限，待实测 */
 #define CHASSIS_GRAVITY_MPS2            9.81f   /* 重力加速度，单位 m/s² */
 
 /* 运动约束：平移按合速度模长限幅，自转按模式取值并限幅。 */
